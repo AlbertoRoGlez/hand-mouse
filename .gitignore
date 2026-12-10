@@ -2,3 +2,8 @@
 __pycache__/
 # personal pointer calibration, created by pressing C in the app
 calibration.json
+# which view was used last and where the window was
+settings.json
+# the numbers the app saw (for tuning), rewritten on every run
+hand_log.csv
+hand_log.old.csv

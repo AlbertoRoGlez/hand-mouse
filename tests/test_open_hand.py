@@ -90,6 +90,75 @@ check("a slightly turned, tilted hand still counts (the signal need not be perfe
       f"facing={f.facing:.2f} up={f.upright:.2f} spread={f.spread:.0f}")
 
 
+# ---------------- the point the pointer follows ----------------
+image, world = make_hand()
+f = hm.extract_features(image, world, W, H)
+thumb, index = (image[4].x * W, image[4].y * H), (image[8].x * W, image[8].y * H)
+check("the pointer follows the point midway between thumb tip and index tip",
+      hm.POINTER_POINT == "pinch" and abs(f.tip_x - (thumb[0] + index[0]) / 2) < 1e-6 and abs(f.tip_y - (thumb[1] + index[1]) / 2) < 1e-6)
+
+
+def closing_pinch(index_share):
+    """Thumb and index tips close to meet; `index_share` is how much of the way the
+    index finger goes (the thumb does the rest). Returns how far the pointer point moves,
+    as a fraction of the gap that was closed."""
+    image, world = make_hand()
+    before = hm.extract_features(image, world, W, H)
+    t, i = image[4], image[8]
+    meet = (t.x + (i.x - t.x) * (1 - index_share), t.y + (i.y - t.y) * (1 - index_share))
+    gap = math.hypot((i.x - t.x) * W, (i.y - t.y) * H)
+    image[4] = SimpleNamespace(x=meet[0], y=meet[1], z=t.z)
+    image[8] = SimpleNamespace(x=meet[0], y=meet[1], z=i.z)
+    after = hm.extract_features(image, world, W, H)
+    return math.hypot(after.tip_x - before.tip_x, after.tip_y - before.tip_y) / gap
+
+
+for share, name in ((0.5, "both fingers meet in the middle"), (0.7, "the index finger does most of the moving"),
+                    (1.0, "only the index finger moves"), (0.0, "only the thumb moves")):
+    moved = closing_pinch(share)
+    check(f"pinching, {name}: the pointer point moves {abs(share - 0.5) * 100:.0f}% of the gap, never more than half",
+          abs(moved - abs(share - 0.5)) < 1e-6, f"(the fingertip itself moves {share * 100:.0f}%)")
+
+keep = hm.POINTER_POINT
+hm.POINTER_POINT = "index"
+f = hm.extract_features(*make_hand(), W, H)
+check('POINTER_POINT = "index" gives the fingertip back', abs(f.tip_x - index[0]) < 1e-6 and abs(f.tip_y - index[1]) < 1e-6)
+hm.POINTER_POINT = keep
+
+import tempfile
+with tempfile.TemporaryDirectory() as d:
+    path = Path(d) / "calibration.json"
+    check("calibration: no file, no point", hm.calibration_point(path) is None)
+    hm.save_corners(hm.DEFAULT_CORNERS, path, aspect=16 / 9)
+    check("calibration: remembers which point it was made with", hm.calibration_point(path) == "pinch" and hm.load_corners(path, aspect=16 / 9) is not None)
+    path.write_text('{"corners": {"tl": [0.1, 0.1], "tr": [0.9, 0.1], "br": [0.9, 0.8], "bl": [0.1, 0.8]}, "aspect": 1.7778}', encoding="utf-8")
+    check("calibration: one from before the change counts as made with the fingertip", hm.calibration_point(path) == "index")
+
+
+# ---------------- the middle-finger gap (index + middle on the thumb = drag) ----------------
+def touching(finger_tip, depth=0.0):
+    """A synthetic hand with the thumb tip brought to this fingertip (8 index, 12 middle).
+    `depth`: how far behind the fingertip the thumb is, in metres (0 = really touching)."""
+    image, world = make_hand()
+    t = image[finger_tip]
+    image[4] = SimpleNamespace(x=t.x, y=t.y, z=t.z)
+    w = world[finger_tip]
+    world[4] = SimpleNamespace(x=w.x, y=w.y, z=w.z + depth)
+    return hm.extract_features(image, world, W, H)
+
+f = measure()
+check("open hand: neither pinch", f.pinch > hm.PINCH_OFF and f.pinch2 > hm.PINCH_OFF, f"index gap {f.pinch:.2f}, middle gap {f.pinch2:.2f}")
+f = touching(12)
+check("thumb on the middle fingertip: the middle gap is closed, the index gap is not",
+      f.pinch2 < hm.PINCH_ON < f.pinch, f"index gap {f.pinch:.2f}, middle gap {f.pinch2:.2f}")
+f = touching(8)
+check("thumb on the index fingertip: the index gap is closed, the middle gap is not",
+      f.pinch < hm.PINCH_ON < f.pinch2, f"index gap {f.pinch:.2f}, middle gap {f.pinch2:.2f}")
+f = touching(12, depth=0.06)
+check("thumb in front of the middle fingertip but 6 cm nearer the camera: not a pinch",
+      f.pinch2 > hm.PINCH_OFF, f"middle gap {f.pinch2:.2f}")
+
+
 # ---------------- the switch itself ----------------
 class Mouse:
     pos = None
