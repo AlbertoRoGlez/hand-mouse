@@ -70,6 +70,7 @@ OPEN = dict(pinch=0.9, index=0.97, middle=0.97, ring=0.96, pinky=0.95)
 POINT = dict(pinch=0.9, index=0.97, middle=0.45, ring=0.45, pinky=0.5)
 PINCH = dict(pinch=0.12, index=0.72, middle=0.9, ring=0.9, pinky=0.9)
 FIST = dict(pinch=0.18, index=0.38, middle=0.38, ring=0.38, pinky=0.4)
+RELAX = dict(pinch=0.9, index=0.7, middle=0.7, ring=0.7, pinky=0.7)  # loose hand: not open, not pointing, not pinching
 GONE = None  # no hand in view
 
 
@@ -422,7 +423,7 @@ ok &= check("preview ring fills up while the pinch is held", 0 < prog[5] < prog[
 # ---------------- drag: quick pinch, then pinch again and hold ----------------
 def drag_run(gap=0.15, hold=0.6, move=(120, 60), move_time=0.5, end="open", **kw):
     """point -> tap -> gap -> pinch and hold -> move -> hold -> (release)."""
-    steps = [(POINT, 0.7, 0, 0), (PINCH, 0.15, 0, 0), (OPEN, gap, 0, 0), (PINCH, hold, 0, 0),
+    steps = [(POINT, 0.7, 0, 0), (PINCH, 0.15, 0, 0), (RELAX, gap, 0, 0), (PINCH, hold, 0, 0),
              (PINCH, move_time, move[0] / move_time, move[1] / move_time), (PINCH, 0.6, 0, 0)]
     if end != "none":
         steps.append((OPEN if end == "open" else GONE, 0.5, 0, 0))
@@ -484,5 +485,77 @@ ok &= check("closed hand, then hand away: pointer still recentres", m.pos == CEN
 
 m, s, _ = run([(POINT, 1.0, 0, 0), (OPEN, 0.5, 0, 0)], start=(200.0, 150.0))
 ok &= check("open hand is shown as its own state", s[-1] == "OPEN HAND", s[-1])
+
+# ---------------- open hand switches gestures off and on ----------------
+HOLD = hm.OPEN_HAND_HOLD_SECONDS
+PAUSE = [(OPEN, HOLD + 0.4, 0, 0)]            # open hand long enough to switch
+CLOSE = [(RELAX, 0.3, 0, 0)]                  # stop showing the open hand
+
+m, s, e = run([(POINT, 0.5, 0, 0), (OPEN, HOLD - 0.2, 0, 0), (POINT, 0.3, 0, 0)])
+ok &= check("a brief open hand does not switch gestures off", e.gestures_paused is False and "GESTURES PAUSED" not in s)
+
+m, s, e = run([(POINT, 0.5, 0, 0)] + PAUSE)
+ok &= check("open hand held: gestures are off and the state says so", e.gestures_paused is True and s[-1] == "GESTURES PAUSED", s[-1])
+ok &= check("the message is the one asked for", hm.PAUSED_MESSAGE == "Gestures paused (open hand to resume)")
+
+m, s, e = run([(POINT, 0.5, 0, 0)] + PAUSE + [(PINCH, 0.15, 0, 0), (RELAX, 0.3, 0, 0),     # click attempt
+                                               (PINCH, 0.3, 0, -200), (PINCH, 0.8, 0, 0), (RELAX, 0.3, 0, 0),  # scroll attempt
+                                               (PINCH, 1.2, 0, 0), (RELAX, 0.3, 0, 0),        # right-click attempt
+                                               (PINCH, 0.15, 0, 0), (RELAX, 0.15, 0, 0), (PINCH, 1.0, 0, 0), (RELAX, 0.3, 0, 0),  # drag attempt
+                                               (POINT, 1.0, 150, 80)])                        # pointer attempt
+ok &= check("while off: no click, scroll, right click, drag or pointer movement",
+            m.events == [] and m.wheel_total == 0 and m.moves_to == 1 and set(s[-90:]) == {"GESTURES PAUSED"}, f"events={m.events} wheel={m.wheel_total} moves={m.moves_to}")
+
+m, s, e = run([(POINT, 0.5, 0, 0)] + PAUSE + CLOSE + PAUSE + CLOSE + [(PINCH, 0.15, 0, 0), (RELAX, 0.3, 0, 0)])
+ok &= check("open hand again: gestures are back on and a pinch clicks", e.gestures_paused is False and m.clicks == 1, f"paused={e.gestures_paused} clicks={m.clicks}")
+
+m, s, e = run([(OPEN, 6.0, 0, 0)])
+ok &= check("keeping the hand open switches only once (does not flip back)", e.gestures_paused is True)
+
+m, s, e = run(PAUSE + [(GONE, 3.0, 0, 0), (POINT, 1.0, 100, 0), (PINCH, 0.15, 0, 0), (RELAX, 0.3, 0, 0)])
+ok &= check("hand goes away and comes back: still off, and the message stays while away",
+            e.gestures_paused is True and m.events == [] and m.pos is None and s[int((HOLD + 0.4) * 30) + 30] == "GESTURES PAUSED", f"{m.events}")
+
+m, s, e = run(PAUSE + [(GONE, 2.0, 0, 0)] + PAUSE)
+ok &= check("hand away, then open hand shown again: back on", e.gestures_paused is False)
+
+m, s, e = run([(POINT, 1.0, 0, 0)] + PAUSE + [(GONE, R + 2, 0, 0)], start=(200.0, 150.0))
+ok &= check("switched off: pointer stays where it was, no recentring", m.pos == left_at and m.moves_to == 1, f"{m.pos}")
+
+prog = []
+m = FakeMouse()
+e = hm.GestureEngine(m, (FW, FH), corners=CORNERS)
+t = 0.0
+for i in range(14):
+    t += 1 / 30
+    e.update(feat(320, 240, OPEN), t)
+    prog.append(e.hold_progress)
+ok &= check("ring fills while the open hand is held", prog[2] == 0 and 0 < prog[6] < prog[10] < prog[13] < 1, f"{[round(p, 2) for p in prog[2::4]]}")
+
+m, s, e = run([(PINCH, 0.3, 0, -200), (PINCH, 0.5, 0, 0), (OPEN, HOLD + 0.4, 0, 0)])
+ok &= check("opening the hand right after scrolling also works as the switch", e.gestures_paused is True and m.wheel_total < 0)
+
+# the same gestures DO act when gestures are on (so the "while off" test above means something)
+m, s, e = run([(POINT, 0.5, 0, 0), (PINCH, 0.15, 0, 0), (RELAX, 1.0, 0, 0),
+               (PINCH, 0.3, 0, -200), (PINCH, 0.8, 0, 0), (RELAX, 1.0, 0, 0),
+               (PINCH, 1.2, 0, 0), (RELAX, 0.3, 0, 0)])
+ok &= check("control: with gestures on, those same movements click, scroll and right-click",
+            m.clicks == 1 and m.wheel_total < 0 and m.right_clicks == 1, f"clicks={m.clicks} wheel={m.wheel_total} right={m.right_clicks}")
+
+# the switch happens one second after the hand opens
+m = FakeMouse()
+e = hm.GestureEngine(m, (FW, FH), corners=CORNERS)
+t, t_open, when = 0.0, None, None
+for i in range(15):
+    t += 1 / 30
+    e.update(feat(320, 240, RELAX), t)
+for i in range(60):
+    t += 1 / 30
+    if t_open is None:
+        t_open = t
+    e.update(feat(320, 240, OPEN), t)
+    if e.gestures_paused and when is None:
+        when = t - t_open
+ok &= check("gestures switch off 1 second after the hand opens", hm.OPEN_HAND_HOLD_SECONDS == 1.0 and when is not None and abs(when - 1.0) <= 0.04, f"after {when:.2f} s")
 
 sys.exit(0 if ok else 1)

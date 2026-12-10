@@ -16,9 +16,13 @@ Gestures (one hand, shown to the camera):
   Point with the index finger (other fingers curled) and move it
       -> the mouse pointer follows the tip of your index finger. The four
          corners you calibrated are the four corners of ALL your screens.
-  Open hand (all fingers stretched)
-      -> nothing happens, and the pointer is parked: it stays where it is
-         even after you take the hand away.
+  Open hand shown to the camera like a "stop" or "high five": palm facing the
+  camera, fingers pointing up and spread apart, held for one second
+      -> gestures are switched off: nothing you do with your hand has any
+         effect, and the preview says "Gestures paused (open hand to resume)".
+         Close or lower the hand, then show the open hand again to switch
+         them back on. The pointer stays where it is. A hand that is merely
+         open, such as one you rest your head on, does not count.
   Hand taken away WITHOUT opening it first, for a few seconds
       -> the pointer goes back to the centre of your screens (only if your
          finger was the last thing to move it, never if you used the real mouse).
@@ -65,7 +69,14 @@ CLICK_MAX_SECONDS = 0.5  # a pinch shorter than this (and without moving) is a c
 RIGHT_CLICK_SECONDS = 0.7   # a pinch held still this long is a right click
 DRAG_ARM_SECONDS = 0.6   # "pinch again" must start within this time after a click to mean drag
 DRAG_HOLD_SECONDS = 0.4  # ...and be held this long; released sooner it is a second click
-OPEN_HAND_MIN = 0.85     # all four fingers at least this straight = open hand (parks the pointer)
+OPEN_HAND_MIN = 0.85     # all four fingers at least this straight = open hand
+# The open hand only counts when it is clearly shown to the camera, so that a
+# hand you rest your head on (seen from the side, fingers together) does not:
+OPEN_FACING_MIN = 0.60   # palm turned towards the camera (1.0 = flat on, 0.0 = seen edge-on)
+OPEN_UPRIGHT_MIN = 0.50  # fingers pointing up (1.0 = straight up, 0.0 = sideways)
+OPEN_SPREAD_MIN = 20.0   # degrees between index and little finger (together ~5, spread ~40)
+OPEN_HAND_HOLD_SECONDS = 1.0  # open hand held this long switches gestures off / back on
+PAUSED_MESSAGE = "Gestures paused (open hand to resume)"
 
 SCROLL_DEADZONE = 0.09   # how far the hand must move after pinching before scrolling starts
 SCROLL_START_SPEED = 120.0  # speed as soon as scrolling starts (120 = one notch per second)
@@ -273,6 +284,9 @@ class Features:
     middle: float
     ring: float
     pinky: float
+    facing: float = 1.0    # how squarely the palm faces the camera: 1 flat on, 0 edge-on
+    upright: float = 1.0   # which way the fingers point: 1 up, 0 sideways, -1 down
+    spread: float = 45.0   # degrees between the index and the little finger
 
 
 def extract_features(landmarks, world, width: int, height: int) -> Features:
@@ -292,6 +306,25 @@ def extract_features(landmarks, world, width: int, height: int) -> Features:
     # sideways; taking the larger keeps the scale steady in both cases.
     scale = max(d2(0, 9), 1.25 * d2(5, 17), 1.0)
     palm_ids = (0, 5, 9, 13, 17)
+
+    def sub(a, b):
+        return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+    def norm(v) -> float:
+        return math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+
+    # Palm plane (wrist, index knuckle, little-finger knuckle): its normal points
+    # along the camera's line of sight when the palm (or back of the hand) is
+    # shown flat to the camera, and sideways when the hand is seen edge-on.
+    a, b = sub(w3[5], w3[0]), sub(w3[17], w3[0])
+    normal = (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+    facing = abs(normal[2]) / norm(normal) if norm(normal) > 1e-9 else 0.0
+    up_len = d2(0, 9)
+    upright = (px[0][1] - px[9][1]) / up_len if up_len > 1e-6 else 0.0  # image y grows downwards
+    f_index, f_pinky = sub(w3[8], w3[5]), sub(w3[20], w3[17])
+    denom = norm(f_index) * norm(f_pinky)
+    cos = (f_index[0] * f_pinky[0] + f_index[1] * f_pinky[1] + f_index[2] * f_pinky[2]) / denom if denom > 1e-9 else 1.0
+    spread = math.degrees(math.acos(max(-1.0, min(1.0, cos))))
     return Features(
         palm_x=sum(px[i][0] for i in palm_ids) / len(palm_ids),
         palm_y=sum(px[i][1] for i in palm_ids) / len(palm_ids),
@@ -303,6 +336,9 @@ def extract_features(landmarks, world, width: int, height: int) -> Features:
         middle=straightness(9),
         ring=straightness(13),
         pinky=straightness(17),
+        facing=facing,
+        upright=upright,
+        spread=spread,
     )
 
 
@@ -506,6 +542,7 @@ class GestureEngine:
         self.dragging = False
         self.fy = OneEuro()                       # palm height, for scrolling
         self.ftx, self.fty = OneEuro(), OneEuro() # index fingertip, for the pointer
+        self.gestures_paused = False                  # switched off / on by showing an open hand
         self.app_pos: tuple[int, int] | None = None   # where this app last left the pointer
         self.lost_since: float | None = None          # when the hand went out of view
         self.reset()
@@ -529,6 +566,10 @@ class GestureEngine:
         self.hold_progress = 0.0      # 0..1 ring shown in the preview while a pinch is held
         self.last_click_t = -1e9
         self.drag_offset = (0.0, 0.0)
+        self.open_since: float | None = None   # when the current open hand started
+        self.open_raw = False
+        self.open_raw_since: float | None = None
+        self.open_used = False                 # this open hand has already done its switch
         self.pinch.reset()
         self.point.reset()
         self.open.reset()
@@ -550,10 +591,44 @@ class GestureEngine:
         self.last_t: float | None = None
         self.scroll_speed = 0.0
 
+    def _open_hand(self, f: Features, pinching: bool, now: float) -> bool:
+        """Tracks the open hand. Held for OPEN_HAND_HOLD_SECONDS it switches
+        gestures off, or back on; the hand must stop being open (or leave the
+        picture) before it can switch again."""
+        raw = (not pinching and f.pinch > PINCH_OFF
+               and min(f.index, f.middle, f.ring, f.pinky) > OPEN_HAND_MIN
+               and f.facing >= OPEN_FACING_MIN and f.upright >= OPEN_UPRIGHT_MIN and f.spread >= OPEN_SPREAD_MIN)
+        if raw and not self.open_raw:
+            self.open_raw_since = now  # first picture in which the hand looked open
+        self.open_raw = raw
+        is_open = self.open.update(raw)
+        if not is_open:
+            self.open_since = None
+            self.open_used = False
+            if not self.pinching:
+                self.hold_progress = 0.0
+            return False
+        if self.open_since is None:  # count from when the hand opened, not from when that was confirmed
+            self.open_since = self.open_raw_since if self.open_raw_since is not None else now
+        if not self.open_used:
+            self.hold_progress = min(1.0, (now - self.open_since) / OPEN_HAND_HOLD_SECONDS)
+            if now - self.open_since >= OPEN_HAND_HOLD_SECONDS:
+                self.open_used = True
+                self.hold_progress = 0.0
+                self.gestures_paused = not self.gestures_paused
+                self.app_pos = None  # the pointer stays where it is
+        return True
+
     def update(self, f: Features, now: float) -> str:
         dt = 0.0 if self.last_t is None else min(now - self.last_t, 0.1)
         self.last_t = now
         self.lost_since = None
+        if self.gestures_paused:
+            # Switched off: only the open hand (to switch back on) is looked at.
+            self.pinch.reset()
+            self.point.reset()
+            self._open_hand(f, False, now)
+            return "GESTURES PAUSED" if self.gestures_paused else "OPEN HAND"
         fs = self.fs
         y = self.fy(f.palm_y * fs, now) / fs
         tx, ty = self.ftx(f.tip_x * fs, now) / fs, self.fty(f.tip_y * fs, now) / fs
@@ -571,8 +646,9 @@ class GestureEngine:
             raw_point = f.index > POINT_INDEX_ON and others < POINT_OTHERS_ON
         pointing = self.point.update(raw_point and not pinching and f.pinch > PINCH_OFF)
 
-        open_hand = self.open.update(
-            not pinching and min(f.index, f.middle, f.ring, f.pinky) > OPEN_HAND_MIN)
+        open_hand = self._open_hand(f, pinching, now)
+        if self.gestures_paused:
+            return "GESTURES PAUSED"
 
         if pinching:
             return self._pinch(f, y, tx, ty, now, dt)
@@ -623,7 +699,7 @@ class GestureEngine:
                 left, top, width, height = self.desktop
                 self.mouse.move_to(left + (width - 1) // 2, top + (height - 1) // 2)
             self.app_pos = None
-        return "NO HAND"
+        return "GESTURES PAUSED" if self.gestures_paused else "NO HAND"
 
     def _put_pointer(self, target: tuple[int, int]) -> None:
         self.mouse.move_to(*target)
@@ -945,6 +1021,7 @@ STATE_COLORS = {  # BGR
     "RIGHT CLICK": (200, 80, 255),
     "DRAG": (60, 120, 255),
     "OPEN HAND": (200, 200, 120),
+    "GESTURES PAUSED": (60, 160, 255),
     "SCROLL": (90, 220, 90),
     "SCROLL UP": (90, 220, 90),
     "SCROLL DOWN": (90, 220, 90),
@@ -1024,6 +1101,14 @@ def draw_preview(cv2, frame, landmarks, connections, state: str, scroll_only: bo
     if calib is None:
         if pts and hold_progress > 0:  # ring that fills while a pinch is held (right click / drag)
             cv2.ellipse(frame, pts[8], (22, 22), -90, 0, int(360 * hold_progress), (255, 255, 255), 4, cv2.LINE_AA)
+        if state == "GESTURES PAUSED":
+            (tw, th), _ = cv2.getTextSize(PAUSED_MESSAGE, cv2.FONT_HERSHEY_SIMPLEX, 0.8, 2)
+            scale = 0.8 * min(1.0, (w - 24) / tw)
+            (tw, th), _ = cv2.getTextSize(PAUSED_MESSAGE, cv2.FONT_HERSHEY_SIMPLEX, scale, 2)
+            y0 = h // 2 - th
+            frame[y0 - 14:y0 + 2 * th + 14] = frame[y0 - 14:y0 + 2 * th + 14] // 4  # dark band behind the text
+            outlined_text(cv2, frame, PAUSED_MESSAGE, ((w - tw) // 2, h // 2 + th // 2), scale, color)
+            return frame
         outlined_text(cv2, frame, state + ("  [scroll only]" if scroll_only else ""), (14, 36), 0.9, color)
         return frame
 
@@ -1056,6 +1141,8 @@ def main() -> int:
     parser.add_argument("--camera", type=int, default=0, help="camera number (default 0)")
     parser.add_argument("--exclusive-camera", action="store_true",
                         help="take the camera for Hand Mouse alone (the old way); video calls cannot use it at the same time")
+    parser.add_argument("--show-numbers", action="store_true",
+                        help="show the open-hand measurements (facing, upright, spread) in the preview, for tuning")
     parser.add_argument("--practice", action="store_true", help="show the preview and the detected gestures, but do not touch the mouse")
     parser.add_argument("--selftest", action="store_true", help="check camera + hand tracking for a few seconds, without touching the mouse")
     parser.add_argument("--seconds", type=float, default=0.0, help=argparse.SUPPRESS)  # auto-quit, for testing
@@ -1270,10 +1357,12 @@ def main() -> int:
                     engine.reset()
                     size_preview(False)
                     state = "IDLE"
-            elif features:
-                state = engine.update(features, now)
             else:
-                state = engine.no_hand(now)
+                was_off = engine.gestures_paused
+                state = engine.update(features, now) if features else engine.no_hand(now)
+                if engine.gestures_paused != was_off:
+                    beep()
+                    print(PAUSED_MESSAGE if engine.gestures_paused else "Gestures on again.")
             stats["frames"] += 1
             if not announced:  # printed after start-up so it lands below the library's log lines
                 announced = True
@@ -1299,6 +1388,10 @@ def main() -> int:
                 view = frame if (w, h) == view_size else cv2.resize(frame, view_size, interpolation=cv2.INTER_AREA)
                 draw_preview(cv2, view, landmarks, connections, state,
                              engine.scroll_only, shown, calib, engine.hold_progress)
+                if args.show_numbers and features:
+                    fingers = min(features.index, features.middle, features.ring, features.pinky)
+                    outlined_text(cv2, view, f"straight {fingers:.2f}  facing {features.facing:.2f}  up {features.upright:.2f}  "
+                                             f"spread {features.spread:.0f}", (12, view.shape[0] - 14), 0.6, (255, 255, 255))
                 cv2.imshow(WINDOW, with_buttons(cv2, np, view, button_labels(False, calib is not None, engine.scroll_only)))
                 actions = pending_actions(cv2.waitKey(1) & 0xFF)
                 if "quit" in actions:

@@ -18,10 +18,14 @@ Show one hand to the camera.
 | Pinch and hold still about 0.7 s | Right click |
 | Quick pinch, then pinch again and hold, then move | Drag / select text; let go to drop |
 | Point with the index finger, other fingers curled | Pointer follows the fingertip, across all screens |
-| Open hand (all fingers stretched) | Nothing happens, and the pointer is parked where it is |
+| Open hand shown to the camera (palm facing it, fingers up and spread), held 1 s | Switches gestures off; the preview shows "Gestures paused (open hand to resume)". Close or lower the hand, then show the open hand for 1 s again to switch them back on |
 | Hand taken away without opening it first, for 4 s | Pointer returns to the centre of the desktop |
 
 Scrolling goes to the window under the mouse pointer.
+
+The open hand only counts when it is clearly shown to the camera, like a "stop"
+or "high five". A hand that is merely open, such as one you rest your head on,
+is ignored.
 
 ## Buttons
 
@@ -92,6 +96,7 @@ No internet connection is needed after setup.
 | `--camera N` | Use camera number N (default 0) |
 | `--exclusive-camera` | Take the camera for Hand Mouse alone; calls cannot use it at the same time |
 | `--selftest` | Check camera and hand tracking for 4 seconds |
+| `--show-numbers` | Show the open-hand measurements (facing, up, spread) in the preview, for tuning |
 
 ## Tuning
 
@@ -100,8 +105,9 @@ Speeds, hold times and sensitivities are constants at the top of
 
 - `SCROLL_GAIN`, `SCROLL_DEADZONE` for scroll speed and how far the hand must move before scrolling starts
 - `POINTER_AVERAGE_SECONDS` for pointer steadiness against lag
-- `RIGHT_CLICK_SECONDS`, `DRAG_HOLD_SECONDS` for the hold times
+- `RIGHT_CLICK_SECONDS`, `DRAG_HOLD_SECONDS`, `OPEN_HAND_HOLD_SECONDS` for the hold times
 - `RECENTER_SECONDS` for the return to centre (0 turns it off)
+- `OPEN_FACING_MIN`, `OPEN_UPRIGHT_MIN`, `OPEN_SPREAD_MIN` for how clearly the open hand must be shown
 
 ## Tests
 
@@ -111,6 +117,7 @@ The gesture logic is tested with simulated hand data; no camera is needed.
 .venv\Scripts\python.exe tests\test_engine.py
 .venv\Scripts\python.exe tests\test_calibration_view.py
 .venv\Scripts\python.exe tests\test_buttons.py
+.venv\Scripts\python.exe tests\test_open_hand.py
 ```
 
 ## Credits
