@@ -1,0 +1,1096 @@
+"""Hand Mouse - scroll and control the mouse with hand gestures through the webcam.
+
+Gestures (one hand, shown to the camera):
+
+  Pinch thumb + index and HOLD, then move the hand up / down
+      -> scrolls down / up (hand up = read further, like dragging the page
+         on a touch screen). The further from where you pinched, the faster.
+         Bring the hand back to where you pinched to stop, let go to finish.
+  Quick pinch and release (without moving)
+      -> left click. Two quick pinches = double click.
+  Pinch and hold still (about 0.7 s, a ring fills in the preview)
+      -> right click.
+  Quick pinch, then pinch again and HOLD (ring fills), then move the hand
+      -> drag / select text: the left button stays down and the pointer
+         follows your hand until you let go.
+  Point with the index finger (other fingers curled) and move it
+      -> the mouse pointer follows the tip of your index finger. The four
+         corners you calibrated are the four corners of ALL your screens.
+  Open hand (all fingers stretched)
+      -> nothing happens, and the pointer is parked: it stays where it is
+         even after you take the hand away.
+  Hand taken away WITHOUT opening it first, for a few seconds
+      -> the pointer goes back to the centre of your screens (only if your
+         finger was the last thing to move it, never if you used the real mouse).
+
+Keys:
+  Ctrl+Alt+H   pause / resume from anywhere (the camera is switched off while paused)
+  In the preview window (click it first):
+      C  calibrate: the app asks you to put your index finger on the top right,
+         top left, bottom right and bottom left corners (C again cancels)
+      P  pause      M  scroll-only on/off      Esc or Q  quit
+
+Scrolling goes to whatever window is under the mouse pointer, so leave the
+pointer over the document you are reading.
+
+Everything runs locally: frames are analysed in memory and never saved or sent.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import math
+import sys
+import threading
+import time
+from collections import deque
+from ctypes import wintypes
+from dataclasses import dataclass
+from pathlib import Path
+
+# --------------------------------------------------------------------------
+# Tuning. Change these if a gesture feels too sensitive or not sensitive enough.
+# Distances are measured in "hand lengths" (wrist to knuckles), so they do not
+# depend on how far the hand is from the camera.
+# --------------------------------------------------------------------------
+PINCH_ON = 0.22          # thumb-index distance below this starts a pinch
+PINCH_OFF = 0.34         # ...and above this ends it
+FIST_INDEX_MIN = 0.50    # index finger more curled than this = fist, not a pinch
+
+CLICK_MAX_SECONDS = 0.5  # a pinch shorter than this (and without moving) is a click
+RIGHT_CLICK_SECONDS = 0.7   # a pinch held still this long is a right click
+DRAG_ARM_SECONDS = 0.6   # "pinch again" must start within this time after a click to mean drag
+DRAG_HOLD_SECONDS = 0.4  # ...and be held this long; released sooner it is a second click
+OPEN_HAND_MIN = 0.85     # all four fingers at least this straight = open hand (parks the pointer)
+
+SCROLL_DEADZONE = 0.09   # how far the hand must move after pinching before scrolling starts
+SCROLL_START_SPEED = 120.0  # speed as soon as scrolling starts (120 = one notch per second)
+SCROLL_GAIN = 2400.0     # scroll speed; raise for faster, lower for slower
+SCROLL_EXPONENT = 1.5    # >1 = gentle near the centre, fast further out
+SCROLL_MAX = 5000.0      # top speed, in wheel units per second (120 = one notch)
+WHEEL_QUANTUM = 30       # smoothness; set to 120 if an app ignores the scrolling
+
+CURSOR_GAIN = 2.5        # pointer speed (only used with --relative)
+POINTER_AVERAGE_SECONDS = 0.3  # the pointer is the average of where the fingertip was over this long;
+                               # longer = steadier (also while pinching to click) but slower to follow
+POINTER_SLACK = 3        # pointer ignores finger tremor smaller than this many screen pixels
+SETTLE_SECONDS = 0.25    # pointer stays still this long after a pinch
+
+DEFAULT_AREA = (0.22, 0.20, 0.78, 0.72)  # pointer area before calibrating (fractions of the camera image)
+CALIB_READY_SECONDS = 3   # countdown before calibration starts
+CALIB_HOLD_SECONDS = 1.0  # how long the fingertip must stay still on a corner
+CALIB_STILL = 0.035       # "still" = the fingertip stays within this fraction of the image
+CALIB_INDEX_MIN = 0.70    # the index finger must be at least this straight to count
+CALIB_MIN_SEPARATION = 0.12  # a new corner must be at least this far from the previous ones
+CALIB_STEP_TIMEOUT = 25   # seconds to wait for each corner before giving up
+CALIB_INSET = 0.03        # pull the corners in a little so screen edges are easy to reach
+
+POINT_INDEX_ON, POINT_INDEX_OFF = 0.85, 0.75     # index must be this straight
+POINT_OTHERS_ON, POINT_OTHERS_OFF = 0.78, 0.88   # other fingers must be this curled
+
+HAND_LOST_SECONDS = 0.35  # gestures are cancelled if the hand vanishes this long
+RECENTER_SECONDS = 4.0    # no hand for this long -> pointer returns to the centre (0 = never)
+
+CAMERA_SIZE = (1280, 720)  # asked from the camera; it falls back to what it supports
+LEGACY_ASPECT = 4 / 3      # calibrations saved before the wide view was used
+
+MODEL_PATH = Path(__file__).resolve().parent / "models" / "hand_landmarker.task"
+CALIBRATION_PATH = Path(__file__).resolve().parent / "calibration.json"
+WINDOW = "Hand Mouse"
+
+
+# --------------------------------------------------------------------------
+# Mouse output (Windows)
+# --------------------------------------------------------------------------
+class WinMouse:
+    MOVE, LEFTDOWN, LEFTUP, RIGHTDOWN, RIGHTUP, WHEEL = 0x0001, 0x0002, 0x0004, 0x0008, 0x0010, 0x0800
+
+    def __init__(self) -> None:
+        self.user32 = ctypes.WinDLL("user32", use_last_error=True)
+        self.user32.mouse_event.argtypes = [
+            wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_long, ctypes.c_void_p,
+        ]
+        self.user32.mouse_event.restype = None
+        self.user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+        self.user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+
+    def screen_width(self) -> int:
+        return int(self.user32.GetSystemMetrics(0)) or 1920
+
+    def virtual_screen(self) -> tuple[int, int, int, int]:
+        """(left, top, width, height) of the rectangle covering every monitor."""
+        g = self.user32.GetSystemMetrics
+        w, h = int(g(78)), int(g(79))
+        if w <= 0 or h <= 0:
+            return (0, 0, self.screen_width(), int(g(1)) or 1080)
+        return (int(g(76)), int(g(77)), w, h)
+
+    def move_by(self, dx: int, dy: int) -> None:
+        pt = wintypes.POINT()
+        if self.user32.GetCursorPos(ctypes.byref(pt)):
+            self.user32.SetCursorPos(pt.x + dx, pt.y + dy)
+
+    def move_to(self, x: int, y: int) -> None:
+        self.user32.SetCursorPos(x, y)
+
+    def position(self) -> tuple[int, int] | None:
+        pt = wintypes.POINT()
+        return (pt.x, pt.y) if self.user32.GetCursorPos(ctypes.byref(pt)) else None
+
+    def wheel(self, delta: int) -> None:
+        self.user32.mouse_event(self.WHEEL, 0, 0, delta, None)
+
+    def click(self) -> None:
+        self.user32.mouse_event(self.LEFTDOWN, 0, 0, 0, None)
+        self.user32.mouse_event(self.LEFTUP, 0, 0, 0, None)
+
+    def left_down(self) -> None:
+        self.user32.mouse_event(self.LEFTDOWN, 0, 0, 0, None)
+
+    def left_up(self) -> None:
+        self.user32.mouse_event(self.LEFTUP, 0, 0, 0, None)
+
+    def right_click(self) -> None:
+        self.user32.mouse_event(self.RIGHTDOWN, 0, 0, 0, None)
+        self.user32.mouse_event(self.RIGHTUP, 0, 0, 0, None)
+
+    def double_click_time(self) -> float:
+        """Windows' double-click speed setting, in seconds."""
+        return (int(self.user32.GetDoubleClickTime()) or 500) / 1000.0
+
+
+class PracticeMouse(WinMouse):
+    """Used by --practice: knows the real screens, but never moves, scrolls or clicks."""
+
+    def move_by(self, dx: int, dy: int) -> None: ...
+    def move_to(self, x: int, y: int) -> None: ...
+    def wheel(self, delta: int) -> None: ...
+    def click(self) -> None: ...
+    def left_down(self) -> None: ...
+    def left_up(self) -> None: ...
+    def right_click(self) -> None: ...
+
+
+class NullMouse:
+    """Used by --selftest: records nothing, moves nothing."""
+
+    def screen_width(self) -> int:
+        return 1920
+
+    def virtual_screen(self) -> tuple[int, int, int, int]:
+        return (0, 0, 1920, 1080)
+
+    def position(self) -> tuple[int, int] | None:
+        return None
+
+    def double_click_time(self) -> float:
+        return 0.5
+
+    def move_by(self, dx: int, dy: int) -> None: ...
+    def move_to(self, x: int, y: int) -> None: ...
+    def wheel(self, delta: int) -> None: ...
+    def click(self) -> None: ...
+    def left_down(self) -> None: ...
+    def left_up(self) -> None: ...
+    def right_click(self) -> None: ...
+
+
+# --------------------------------------------------------------------------
+# Small helpers
+# --------------------------------------------------------------------------
+class OneEuro:
+    """One Euro filter: steady when the hand is still, responsive when it moves."""
+
+    def __init__(self, min_cutoff: float = 0.5, beta: float = 0.04, d_cutoff: float = 1.0):
+        self.min_cutoff, self.beta, self.d_cutoff = min_cutoff, beta, d_cutoff
+        self.x: float | None = None
+        self.dx = 0.0
+        self.t = 0.0
+
+    @staticmethod
+    def _alpha(dt: float, cutoff: float) -> float:
+        tau = 1.0 / (2.0 * math.pi * cutoff)
+        return 1.0 / (1.0 + tau / dt)
+
+    def reset(self) -> None:
+        self.x = None
+        self.dx = 0.0
+
+    def __call__(self, x: float, t: float) -> float:
+        if self.x is None:
+            self.x, self.t = x, t
+            return x
+        dt = max(t - self.t, 1e-3)
+        a_d = self._alpha(dt, self.d_cutoff)
+        self.dx = a_d * ((x - self.x) / dt) + (1.0 - a_d) * self.dx
+        a = self._alpha(dt, self.min_cutoff + self.beta * abs(self.dx))
+        self.x = a * x + (1.0 - a) * self.x
+        self.t = t
+        return self.x
+
+
+class Debounce:
+    """A boolean that only flips after `n` consecutive frames agree."""
+
+    def __init__(self, n: int = 2):
+        self.n = n
+        self.state = False
+        self._count = 0
+
+    def update(self, raw: bool) -> bool:
+        if raw == self.state:
+            self._count = 0
+        else:
+            self._count += 1
+            if self._count >= self.n:
+                self.state = raw
+                self._count = 0
+        return self.state
+
+    def reset(self) -> None:
+        self.state = False
+        self._count = 0
+
+
+@dataclass
+class Features:
+    """What the gesture logic needs to know about the hand in one frame."""
+
+    palm_x: float   # palm centre, camera pixels (mirrored image)
+    palm_y: float
+    tip_x: float    # tip of the index finger, camera pixels
+    tip_y: float
+    scale: float    # hand length in camera pixels
+    pinch: float    # thumb tip to index tip distance, in hand lengths
+    index: float    # straightness of each finger: ~1.0 straight, ~0.4 curled
+    middle: float
+    ring: float
+    pinky: float
+
+
+def extract_features(landmarks, world, width: int, height: int) -> Features:
+    px = [(lm.x * width, lm.y * height) for lm in landmarks]
+    w3 = [(lm.x, lm.y, lm.z) for lm in world]
+
+    def d2(a: int, b: int) -> float:
+        return math.dist(px[a], px[b])
+
+    def straightness(mcp: int) -> float:
+        # distance knuckle->tip divided by the finger's full length (3D, so it
+        # does not depend on how the hand is turned)
+        length = sum(math.dist(w3[i], w3[i + 1]) for i in range(mcp, mcp + 3))
+        return math.dist(w3[mcp], w3[mcp + 3]) / length if length > 1e-6 else 0.0
+
+    # Palm length shrinks when the hand tilts forward, palm width when it turns
+    # sideways; taking the larger keeps the scale steady in both cases.
+    scale = max(d2(0, 9), 1.25 * d2(5, 17), 1.0)
+    palm_ids = (0, 5, 9, 13, 17)
+    return Features(
+        palm_x=sum(px[i][0] for i in palm_ids) / len(palm_ids),
+        palm_y=sum(px[i][1] for i in palm_ids) / len(palm_ids),
+        tip_x=px[8][0],
+        tip_y=px[8][1],
+        scale=scale,
+        pinch=d2(4, 8) / scale,
+        index=straightness(5),
+        middle=straightness(9),
+        ring=straightness(13),
+        pinky=straightness(17),
+    )
+
+
+# --------------------------------------------------------------------------
+# Pointer area: four corners in the camera image <-> the corners of the screens
+# --------------------------------------------------------------------------
+# Corners are stored as {"tl": (x, y), "tr": ..., "br": ..., "bl": ...}, each a
+# fraction of the (mirrored) camera image: (0, 0) is its top left.
+CORNER_ORDER = ("tl", "tr", "br", "bl")
+CORNER_STEPS = (  # the order the calibration asks for them
+    ("tr", "TOP RIGHT"),
+    ("tl", "TOP LEFT"),
+    ("br", "BOTTOM RIGHT"),
+    ("bl", "BOTTOM LEFT"),
+)
+
+
+def corners_from_area(area) -> dict:
+    x0, y0, x1, y1 = area
+    return {"tl": (x0, y0), "tr": (x1, y0), "br": (x1, y1), "bl": (x0, y1)}
+
+
+DEFAULT_CORNERS = corners_from_area(DEFAULT_AREA)
+
+
+def check_corners(corners) -> str:
+    """Returns "" if the four corners make a usable area, otherwise the reason."""
+    try:
+        c = {k: (float(corners[k][0]), float(corners[k][1])) for k in CORNER_ORDER}
+    except (KeyError, TypeError, ValueError, IndexError):
+        return "a corner is missing"
+    if any(not (-0.1 <= v <= 1.1) for p in c.values() for v in p):
+        return "a corner is outside the camera image"
+    if c["tr"][0] - c["tl"][0] < 0.12 or c["br"][0] - c["bl"][0] < 0.12:
+        return "the left and right corners are too close together (or were swapped)"
+    if c["bl"][1] - c["tl"][1] < 0.10 or c["br"][1] - c["tr"][1] < 0.10:
+        return "the top and bottom corners are too close together (or were swapped)"
+    pts = [c[k] for k in CORNER_ORDER]
+    for i in range(4):
+        (ax, ay), (bx, by), (cx, cy) = pts[i], pts[(i + 1) % 4], pts[(i + 2) % 4]
+        if (bx - ax) * (cy - by) - (by - ay) * (cx - bx) <= 0:
+            return "the four corners do not form a proper four-sided shape"
+    return ""
+
+
+def inset_corners(corners: dict, fraction: float) -> dict:
+    cx = sum(corners[k][0] for k in CORNER_ORDER) / 4
+    cy = sum(corners[k][1] for k in CORNER_ORDER) / 4
+    return {k: (corners[k][0] + (cx - corners[k][0]) * fraction,
+                corners[k][1] + (cy - corners[k][1]) * fraction) for k in CORNER_ORDER}
+
+
+def unit_square_transform(corners: dict) -> tuple[float, ...]:
+    """Perspective transform taking the four corners to (0,0) (1,0) (1,1) (0,1).
+
+    So each corner the user showed lands exactly on its screen corner, even if
+    the four points are not a perfect rectangle.
+    """
+    import numpy as np
+
+    rows, rhs = [], []
+    for key, (u, v) in zip(CORNER_ORDER, ((0, 0), (1, 0), (1, 1), (0, 1))):
+        x, y = corners[key]
+        rows.append([x, y, 1, 0, 0, 0, -u * x, -u * y])
+        rhs.append(u)
+        rows.append([0, 0, 0, x, y, 1, -v * x, -v * y])
+        rhs.append(v)
+    h = np.linalg.solve(np.array(rows, dtype=float), np.array(rhs, dtype=float))
+    return tuple(float(v) for v in h)
+
+
+def apply_transform(h: tuple[float, ...], x: float, y: float) -> tuple[float, float]:
+    w = h[6] * x + h[7] * y + 1.0
+    if abs(w) < 1e-9:
+        w = 1e-9
+    return (h[0] * x + h[1] * y + h[2]) / w, (h[3] * x + h[4] * y + h[5]) / w
+
+
+def load_corners(path: Path = CALIBRATION_PATH, aspect: float | None = None):
+    """Returns the saved corners, or None if there is no usable calibration.
+
+    `aspect` is the current camera image's width / height. A calibration made
+    with a narrower image (the old 4:3 view is the centre of the wide one) is
+    converted so the same hand positions keep meaning the same thing.
+    """
+    try:
+        import json
+        data = json.loads(path.read_text(encoding="utf-8"))
+        corners = {k: (float(data["corners"][k][0]), float(data["corners"][k][1])) for k in CORNER_ORDER}
+        saved_aspect = float(data.get("aspect", LEGACY_ASPECT))
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
+        return None
+    if aspect and saved_aspect > 0 and abs(saved_aspect - aspect) > 0.01:
+        k = saved_aspect / aspect
+        corners = {key: (0.5 + (x - 0.5) * k, y) for key, (x, y) in corners.items()}
+    return None if check_corners(corners) else corners
+
+
+def save_corners(corners: dict, path: Path = CALIBRATION_PATH, aspect: float | None = None) -> None:
+    import json
+    data = {"corners": {k: [round(corners[k][0], 4), round(corners[k][1], 4)] for k in CORNER_ORDER},
+            "aspect": round(aspect or LEGACY_ASPECT, 4)}
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+class CornerCalibration:
+    """Asks for the four corners one by one; each is taken when the index
+    fingertip has been held still for CALIB_HOLD_SECONDS."""
+
+    def __init__(self, now: float):
+        self.start = now + CALIB_READY_SECONDS
+        self.step = 0                 # index into CORNER_STEPS
+        self.step_t0: float | None = None
+        self.points: dict = {}        # corners captured so far (raw, no inset)
+        self.samples: deque = deque()
+        self.progress = 0.0           # 0..1, how long the finger has been still
+        self.hint = ""
+        self.done = False
+        self.result: dict | None = None
+        self.error = ""
+
+    @property
+    def corner_name(self) -> str:
+        return CORNER_STEPS[min(self.step, len(CORNER_STEPS) - 1)][1]
+
+    def update(self, f: Features | None, frame_w: int, frame_h: int, now: float) -> str:
+        self.progress = 0.0
+        if self.done:
+            return "IDLE"
+        if now < self.start:
+            self.hint = ""
+            return f"GET READY {math.ceil(self.start - now)}"
+        if self.step_t0 is None:
+            self.step_t0 = now
+        key, name = CORNER_STEPS[self.step]
+        if now - self.step_t0 > CALIB_STEP_TIMEOUT:
+            self.done = True
+            self.error = f"no steady index finger was seen for the {name} corner"
+            return "IDLE"
+        if f is None or f.index < CALIB_INDEX_MIN:
+            self.samples.clear()
+            self.hint = "show your index finger"
+            return "CALIBRATING"
+
+        self.samples.append((now, f.tip_x / frame_w, f.tip_y / frame_h))
+        while True:  # keep only the latest run of samples that stay close together
+            xs = [s[1] for s in self.samples]
+            ys = [s[2] for s in self.samples]
+            if max(xs) - min(xs) <= CALIB_STILL and max(ys) - min(ys) <= CALIB_STILL:
+                break
+            self.samples.popleft()
+        mean = (sum(xs) / len(xs), sum(ys) / len(ys))
+
+        if any(math.dist(mean, p) < CALIB_MIN_SEPARATION for p in self.points.values()):
+            self.samples.clear()  # still sitting on a corner that is already done
+            self.hint = "now move to this corner"
+            return "CALIBRATING"
+
+        held = now - self.samples[0][0]
+        self.hint = "hold still"
+        self.progress = min(1.0, held / CALIB_HOLD_SECONDS)
+        if held >= CALIB_HOLD_SECONDS:
+            self.points[key] = mean
+            self.step += 1
+            self.step_t0 = now
+            self.samples.clear()
+            self.progress = 0.0
+            if self.step == len(CORNER_STEPS):
+                self.done = True
+                self.error = check_corners(self.points)
+                if not self.error:
+                    self.result = inset_corners(self.points, CALIB_INSET)
+        return "CALIBRATING"
+
+
+# --------------------------------------------------------------------------
+# Gesture logic
+# --------------------------------------------------------------------------
+class GestureEngine:
+    def __init__(self, mouse, frame_size: tuple[int, int], scroll_only: bool = False,
+                 invert: bool = False, relative: bool = False, corners: dict | None = None):
+        self.mouse = mouse
+        self.scroll_only = scroll_only
+        self.invert = invert
+        self.relative = relative   # True = trackpad style, False = calibrated corners -> all screens
+        self.frame_w, self.frame_h = max(frame_size[0], 1), max(frame_size[1], 1)
+        self.desktop = mouse.virtual_screen()
+        self.px_to_screen = mouse.screen_width() / self.frame_w * CURSOR_GAIN
+        self.fs = 640.0 / self.frame_w  # smoothing is tuned for a 640-wide image
+        self.set_corners(corners or DEFAULT_CORNERS)
+        self.double_click_time = mouse.double_click_time()
+        self.pinch = Debounce(2)
+        self.point = Debounce(2)
+        self.open = Debounce(4)                   # open hand, held for a moment
+        self.dragging = False
+        self.fy = OneEuro()                       # palm height, for scrolling
+        self.ftx, self.fty = OneEuro(), OneEuro() # index fingertip, for the pointer
+        self.app_pos: tuple[int, int] | None = None   # where this app last left the pointer
+        self.lost_since: float | None = None          # when the hand went out of view
+        self.reset()
+
+    def set_corners(self, corners: dict) -> None:
+        self.corners = corners
+        self.transform = unit_square_transform(corners)
+
+    def reset(self) -> None:
+        """Forget everything (hand lost / paused). Never clicks; lets go of a drag."""
+        if self.dragging:
+            self.mouse.left_up()
+        self.dragging = False
+        self.armed = False            # this pinch came right after a click: hold = drag
+        self.consumed = False         # this pinch already did its job (right click)
+        self.hold_progress = 0.0      # 0..1 ring shown in the preview while a pinch is held
+        self.last_click_t = -1e9
+        self.drag_offset = (0.0, 0.0)
+        self.pinch.reset()
+        self.point.reset()
+        self.open.reset()
+        self.fy.reset()
+        self.ftx.reset()
+        self.fty.reset()
+        self.pinching = False
+        self.scrolled = False
+        self.pinch_t0 = 0.0
+        self.anchor_y = 0.0
+        self.anchor_scale = 1.0
+        self.wheel_acc = 0.0
+        self.last_xy: tuple[float, float] | None = None
+        self.last_target: tuple[int, int] | None = None
+        self.recent: deque = deque()             # (time, x, y): where the fingertip pointed lately
+        self.pointer: tuple[float, float] | None = None  # current (averaged) pointer position
+        self.rem_x = self.rem_y = 0.0
+        self.settle_until = 0.0
+        self.last_t: float | None = None
+        self.scroll_speed = 0.0
+
+    def update(self, f: Features, now: float) -> str:
+        dt = 0.0 if self.last_t is None else min(now - self.last_t, 0.1)
+        self.last_t = now
+        self.lost_since = None
+        fs = self.fs
+        y = self.fy(f.palm_y * fs, now) / fs
+        tx, ty = self.ftx(f.tip_x * fs, now) / fs, self.fty(f.tip_y * fs, now) / fs
+
+        was_pinching = self.pinch.state
+        raw_pinch = f.pinch < (PINCH_OFF if was_pinching else PINCH_ON) and (
+            was_pinching or f.index > FIST_INDEX_MIN
+        )
+        pinching = self.pinch.update(raw_pinch)
+
+        others = max(f.middle, f.ring, f.pinky)
+        if self.point.state:
+            raw_point = f.index > POINT_INDEX_OFF and others < POINT_OTHERS_OFF
+        else:
+            raw_point = f.index > POINT_INDEX_ON and others < POINT_OTHERS_ON
+        pointing = self.point.update(raw_point and not pinching and f.pinch > PINCH_OFF)
+
+        open_hand = self.open.update(
+            not pinching and min(f.index, f.middle, f.ring, f.pinky) > OPEN_HAND_MIN)
+
+        if pinching:
+            return self._pinch(f, y, tx, ty, now, dt)
+
+        if self.pinching:  # pinch just released
+            self.pinching = False
+            self.hold_progress = 0.0
+            self.settle_until = now + SETTLE_SECONDS
+            self.last_xy = None
+            if self.dragging:  # drop
+                self.dragging = False
+                self.mouse.left_up()
+                self.drag_offset = (0.0, 0.0)
+                self.recent.clear()
+                return "IDLE"
+            quick = self.armed or now - self.pinch_t0 <= CLICK_MAX_SECONDS
+            if quick and not self.scrolled and not self.consumed and not self.scroll_only:
+                self.mouse.click()
+                self.last_click_t = now
+                return "CLICK"
+
+        if pointing and not self.scroll_only:
+            if now >= self.settle_until:
+                if self.relative:
+                    self._move_relative(tx, ty)
+                else:
+                    self._move(f.tip_x, f.tip_y, now)
+            return "MOVE"
+
+        self.last_xy = None
+        self.last_target = None
+        if open_hand:
+            self.app_pos = None  # parked: taking the hand away will not recentre the pointer
+            return "OPEN HAND"
+        return "IDLE"
+
+    def no_hand(self, now: float) -> str:
+        """Call for every frame without a hand."""
+        if self.lost_since is None:
+            self.lost_since = now
+        gone = now - self.lost_since
+        if gone > HAND_LOST_SECONDS and self.last_t is not None:
+            self.reset()
+        if RECENTER_SECONDS and self.app_pos is not None and gone >= RECENTER_SECONDS:
+            # Only if the pointer is still exactly where the finger left it:
+            # if the real mouse moved it since, it is not ours to move.
+            if self.mouse.position() == self.app_pos:
+                left, top, width, height = self.desktop
+                self.mouse.move_to(left + (width - 1) // 2, top + (height - 1) // 2)
+            self.app_pos = None
+        return "NO HAND"
+
+    def _put_pointer(self, target: tuple[int, int]) -> None:
+        self.mouse.move_to(*target)
+        self.last_target = target
+        # read it back: Windows nudges positions that fall in a gap between monitors
+        self.app_pos = self.mouse.position() or target
+
+    def _pinch(self, f: Features, y: float, tx: float, ty: float, now: float, dt: float) -> str:
+        if not self.pinching:
+            self.pinching = True
+            self.scrolled = False
+            self.consumed = False
+            self.hold_progress = 0.0
+            self.pinch_t0 = now
+            self.anchor_y = y
+            self.anchor_scale = f.scale
+            self.wheel_acc = 0.0
+            self.scroll_speed = 0.0
+            self.last_xy = None
+            self.armed = not self.scroll_only and now - self.last_click_t <= DRAG_ARM_SECONDS
+        held = now - self.pinch_t0
+
+        if self.dragging:  # left button is down: the pointer follows the hand
+            if self.relative:
+                self._move_relative(tx, ty)
+            else:
+                self._move(f.tip_x, f.tip_y, now)
+            return "DRAG"
+
+        if self.armed:
+            # Pinched again right after a click. Held: drag. Let go quickly: a
+            # second click. The button goes down only after Windows' double-click
+            # time has passed, so the drag is never mistaken for a double click.
+            start_at = max(self.pinch_t0 + DRAG_HOLD_SECONDS,
+                           self.last_click_t + self.double_click_time + 0.05)
+            self.hold_progress = min(1.0, held / max(start_at - self.pinch_t0, 1e-3))
+            if now >= start_at:
+                self._start_drag(f, tx, ty)
+                return "DRAG"
+            return "PINCH"
+
+        offset = (y - self.anchor_y) / self.anchor_scale  # + = hand moved down
+        beyond = abs(offset) - SCROLL_DEADZONE
+        if beyond > 0 and not self.consumed:
+            self.scrolled = True
+            self.hold_progress = 0.0
+        if not self.scrolled:
+            if not self.scroll_only and not self.consumed:
+                self.hold_progress = min(1.0, held / RIGHT_CLICK_SECONDS)
+                if held >= RIGHT_CLICK_SECONDS:
+                    self.mouse.right_click()
+                    self.consumed = True  # nothing more happens until the fingers open
+                    self.hold_progress = 0.0
+                    return "RIGHT CLICK"
+            return "PINCH"
+        if beyond <= 0:
+            self.scroll_speed = 0.0
+            return "SCROLL"
+
+        speed = min(SCROLL_MAX, SCROLL_START_SPEED + SCROLL_GAIN * beyond ** SCROLL_EXPONENT)
+        direction = 1.0 if offset > 0 else -1.0  # hand up -> page moves on (wheel down), like dragging it
+        if self.invert:
+            direction = -direction
+        self.scroll_speed = speed * direction
+        self.wheel_acc += self.scroll_speed * dt
+        steps = int(self.wheel_acc / WHEEL_QUANTUM)
+        if steps:
+            self.mouse.wheel(steps * WHEEL_QUANTUM)
+            self.wheel_acc -= steps * WHEEL_QUANTUM
+        return "SCROLL UP" if direction > 0 else "SCROLL DOWN"
+
+    def _start_drag(self, f: Features, tx: float, ty: float) -> None:
+        self.dragging = True
+        self.hold_progress = 0.0
+        self.mouse.left_down()
+        self.recent.clear()
+        self.last_xy = (tx, ty)
+        # From here the pointer moves by as much as the hand moves, starting
+        # from where the pointer is now (not from where the pinched finger is).
+        pos = self.mouse.position() or self.pointer
+        self.pointer = (float(pos[0]), float(pos[1])) if pos else None
+        if self.pointer is not None:
+            u, v = apply_transform(self.transform, f.tip_x / self.frame_w, f.tip_y / self.frame_h)
+            left, top, width, height = self.desktop
+            self.drag_offset = (self.pointer[0] - (left + u * (width - 1)),
+                                self.pointer[1] - (top + v * (height - 1)))
+
+    def _move(self, x: float, y: float, now: float) -> None:
+        """Pointer = average of where the fingertip pointed over the last
+        POINTER_AVERAGE_SECONDS. Tremor averages out, and the quick slide of
+        the fingertip when it bends to pinch only moves the pointer a little."""
+        u, v = apply_transform(self.transform, x / self.frame_w, y / self.frame_h)
+        if not self.dragging:
+            u, v = min(1.05, max(-0.05, u)), min(1.05, max(-0.05, v))
+        left, top, width, height = self.desktop
+        self.recent.append((now, left + u * (width - 1) + self.drag_offset[0],
+                            top + v * (height - 1) + self.drag_offset[1]))
+        while now - self.recent[0][0] > POINTER_AVERAGE_SECONDS:
+            self.recent.popleft()
+        goal_x = sum(r[1] for r in self.recent) / len(self.recent)
+        goal_y = sum(r[2] for r in self.recent) / len(self.recent)
+
+        if self.pointer is None:
+            px, py = goal_x, goal_y
+        else:  # ignore what little tremor is left after averaging
+            px, py = self.pointer
+            dx, dy = goal_x - px, goal_y - py
+            dist = math.hypot(dx, dy)
+            if dist > POINTER_SLACK:
+                px += dx * (dist - POINTER_SLACK) / dist
+                py += dy * (dist - POINTER_SLACK) / dist
+        px = min(float(left + width - 1), max(float(left), px))
+        py = min(float(top + height - 1), max(float(top), py))
+        self.pointer = (px, py)
+        target = (round(px), round(py))
+        if target != self.last_target:
+            self._put_pointer(target)
+
+    def _move_relative(self, x: float, y: float) -> None:
+        if self.last_xy is not None:
+            self.rem_x += (x - self.last_xy[0]) * self.px_to_screen
+            self.rem_y += (y - self.last_xy[1]) * self.px_to_screen
+            dx, dy = int(self.rem_x), int(self.rem_y)
+            if dx or dy:
+                self.mouse.move_by(dx, dy)
+                self.rem_x -= dx
+                self.rem_y -= dy
+        self.last_xy = (x, y)
+
+
+# --------------------------------------------------------------------------
+# Global pause hotkey (Ctrl+Alt+H)
+# --------------------------------------------------------------------------
+def start_hotkey_thread(paused: threading.Event) -> None:
+    def run() -> None:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, WM_HOTKEY = 0x1, 0x2, 0x4000, 0x0312
+        if not user32.RegisterHotKey(None, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 0x48):
+            print("Note: Ctrl+Alt+H is taken by another program; use P in the preview window to pause.")
+            return
+        msg = wintypes.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.message == WM_HOTKEY:
+                if paused.is_set():
+                    paused.clear()
+                else:
+                    paused.set()
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+def beep() -> None:
+    try:
+        import winsound
+        winsound.MessageBeep(winsound.MB_OK)
+    except Exception:
+        pass
+
+
+# --------------------------------------------------------------------------
+# Camera + preview
+# --------------------------------------------------------------------------
+def open_camera(cv2, index: int):
+    for backend in (cv2.CAP_DSHOW, cv2.CAP_ANY):
+        cap = cv2.VideoCapture(index, backend)
+        if cap.isOpened():
+            # 1280x720 is this camera's full field of view; its 640x480 mode is
+            # the same picture with the left and right sides cut off.
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_SIZE[0])
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_SIZE[1])
+            cap.set(cv2.CAP_PROP_FPS, 30)
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            ok, _ = cap.read()
+            if ok:
+                return cap
+        cap.release()
+    return None
+
+
+STATE_COLORS = {  # BGR
+    "IDLE": (160, 160, 160),
+    "NO HAND": (90, 90, 90),
+    "PAUSED": (90, 90, 90),
+    "MOVE": (255, 170, 60),
+    "PINCH": (60, 200, 255),
+    "CLICK": (80, 80, 255),
+    "RIGHT CLICK": (200, 80, 255),
+    "DRAG": (60, 120, 255),
+    "OPEN HAND": (200, 200, 120),
+    "SCROLL": (90, 220, 90),
+    "SCROLL UP": (90, 220, 90),
+    "SCROLL DOWN": (90, 220, 90),
+}
+CALIB_COLOR = (255, 80, 220)
+# where the "put your finger here" marker is drawn, as fractions of the image
+CORNER_MARKS = {"tl": (0.08, 0.10), "tr": (0.92, 0.10), "br": (0.92, 0.90), "bl": (0.08, 0.90)}
+
+
+def outlined_text(cv2, frame, text: str, org: tuple[int, int], scale: float, color) -> None:
+    cv2.putText(frame, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), 4, cv2.LINE_AA)
+    cv2.putText(frame, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale, color, 2, cv2.LINE_AA)
+
+
+def draw_preview(cv2, frame, landmarks, connections, state: str, scroll_only: bool,
+                 corners: dict | None = None, calib: CornerCalibration | None = None,
+                 hold_progress: float = 0.0):
+    h, w = frame.shape[:2]
+    color = CALIB_COLOR if calib is not None else STATE_COLORS.get(state, (160, 160, 160))
+
+    def to_px(p) -> tuple[int, int]:
+        return int(p[0] * w), int(p[1] * h)
+
+    if corners and calib is None:  # the pointer area: its corners are the corners of the screens
+        quad_color = color if state == "MOVE" else (120, 120, 120)
+        pts = [to_px(corners[k]) for k in CORNER_ORDER]
+        for i in range(4):
+            cv2.line(frame, pts[i], pts[(i + 1) % 4], quad_color, 2, cv2.LINE_AA)
+
+    pts = None
+    if landmarks:
+        pts = [(int(lm.x * w), int(lm.y * h)) for lm in landmarks]
+        for c in connections:
+            cv2.line(frame, pts[c.start], pts[c.end], (220, 220, 220), 1, cv2.LINE_AA)
+        for i in ((8,) if calib is not None else (4, 8)):
+            cv2.circle(frame, pts[i], 6, color, -1, cv2.LINE_AA)
+
+    cv2.rectangle(frame, (0, 0), (w - 1, h - 1), color, 6)
+
+    if calib is None:
+        if pts and hold_progress > 0:  # ring that fills while a pinch is held (right click / drag)
+            cv2.ellipse(frame, pts[8], (22, 22), -90, 0, int(360 * hold_progress), (255, 255, 255), 4, cv2.LINE_AA)
+        outlined_text(cv2, frame, state + ("  [scroll only]" if scroll_only else ""), (14, 36), 0.9, color)
+        return frame
+
+    for p in calib.points.values():  # corners already taken
+        cv2.circle(frame, to_px(p), 9, (90, 220, 90), -1, cv2.LINE_AA)
+    if state.startswith("GET READY"):
+        outlined_text(cv2, frame, "CALIBRATION", (w // 2 - 110, h // 2 - 20), 1.0, color)
+        outlined_text(cv2, frame, state, (w // 2 - 110, h // 2 + 25), 1.0, color)
+        return frame
+    key = CORNER_STEPS[min(calib.step, len(CORNER_STEPS) - 1)][0]
+    mark = to_px(CORNER_MARKS[key])
+    cv2.circle(frame, mark, 22, color, 3, cv2.LINE_AA)
+    cv2.circle(frame, mark, 5, color, -1, cv2.LINE_AA)
+    outlined_text(cv2, frame, f"{min(calib.step + 1, 4)}/4  INDEX FINGER:", (w // 2 - 150, h // 2 - 25), 0.8, color)
+    outlined_text(cv2, frame, calib.corner_name, (w // 2 - 150, h // 2 + 15), 1.1, color)
+    if calib.hint:
+        outlined_text(cv2, frame, calib.hint, (w // 2 - 150, h // 2 + 50), 0.7, (255, 255, 255))
+    if pts and calib.progress > 0:  # ring that fills while the finger is held still
+        cv2.ellipse(frame, pts[8], (20, 20), -90, 0, int(360 * calib.progress), (90, 220, 90), 4, cv2.LINE_AA)
+    return frame
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Scroll and control the mouse with hand gestures.")
+    parser.add_argument("--scroll-only", action="store_true", help="only scroll; never move the pointer or click")
+    parser.add_argument("--invert", action="store_true", help="hand down scrolls down instead (joystick style)")
+    parser.add_argument("--calibrate", action="store_true", help="start by calibrating the four corners of the pointer area")
+    parser.add_argument("--relative", action="store_true", help="move the pointer trackpad-style instead of mapping the corners onto the screens")
+    parser.add_argument("--no-preview", action="store_true", help="do not show the small camera window")
+    parser.add_argument("--camera", type=int, default=0, help="camera number (default 0)")
+    parser.add_argument("--practice", action="store_true", help="show the preview and the detected gestures, but do not touch the mouse")
+    parser.add_argument("--selftest", action="store_true", help="check camera + hand tracking for a few seconds, without touching the mouse")
+    parser.add_argument("--seconds", type=float, default=0.0, help=argparse.SUPPRESS)  # auto-quit, for testing
+    args = parser.parse_args()
+    time_limit = args.seconds or (4.0 if args.selftest else 0.0)
+
+    try:  # make pointer coordinates match real pixels on scaled displays
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        pass
+
+    import cv2
+    import mediapipe as mp
+    from mediapipe.tasks.python import vision
+
+    if not MODEL_PATH.exists():
+        print(f"Model file missing: {MODEL_PATH}")
+        return 1
+
+    landmarker = vision.HandLandmarker.create_from_options(
+        vision.HandLandmarkerOptions(
+            base_options=mp.tasks.BaseOptions(model_asset_path=str(MODEL_PATH)),
+            running_mode=vision.RunningMode.VIDEO,
+            num_hands=1,
+            min_hand_detection_confidence=0.6,
+            min_hand_presence_confidence=0.6,
+            min_tracking_confidence=0.6,
+        )
+    )
+    connections = vision.HandLandmarksConnections.HAND_CONNECTIONS
+
+    cap = open_camera(cv2, args.camera)
+    if cap is None:
+        print("Could not open the camera. Is another app (Teams, Zoom, Camera...) using it?")
+        return 1
+    frame_size = (int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 640, int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 480)
+
+    mouse = NullMouse() if args.selftest else PracticeMouse() if args.practice else WinMouse()
+    aspect = frame_size[0] / frame_size[1]
+    view_size = (640, round(640 / aspect))  # the preview is drawn at this size
+    saved_corners = load_corners(aspect=aspect)
+    engine = GestureEngine(mouse, frame_size, scroll_only=args.scroll_only, invert=args.invert,
+                           relative=args.relative, corners=saved_corners)
+    calib: CornerCalibration | None = None
+    want_calibration = args.calibrate and not args.selftest and not args.relative
+    paused = threading.Event()
+    show = not (args.no_preview or args.selftest)
+    announced = args.selftest
+
+    if not args.selftest:
+        start_hotkey_thread(paused)
+
+    screen_w = mouse.screen_width()
+    screen_h = int(ctypes.windll.user32.GetSystemMetrics(1)) or 1080
+
+    def size_preview(big: bool) -> None:
+        if show:  # larger while calibrating, so the instructions are easy to read
+            pw = 640 if big else 320
+            ph = round(pw / aspect)
+            cv2.resizeWindow(WINDOW, pw, ph)
+            cv2.moveWindow(WINDOW, max(0, screen_w - pw - 30), max(0, screen_h - ph - 110))
+
+    def start_calibration(now: float) -> CornerCalibration:
+        engine.reset()
+        size_preview(True)
+        print(f"\nCALIBRATION. Starting in {CALIB_READY_SECONDS} seconds. You will be asked for four corners, in this order:\n"
+              "  top right, top left, bottom right, bottom left.\n"
+              "For each one, put the tip of your index finger there and hold it still for a second\n"
+              "until you hear a beep. Go as far into the corner as your hand is still tracked\n"
+              "(the white lines on your hand stay visible). Press C again to cancel.")
+        return CornerCalibration(now)
+
+    if show:
+        cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
+        size_preview(False)
+        cv2.setWindowProperty(WINDOW, cv2.WND_PROP_TOPMOST, 1)
+
+    t_start = time.monotonic()
+    last_ts = -1
+    read_failures = 0
+    stats = {"frames": 0, "hand": 0, "brightness": 0.0}
+    paused_frame = None
+
+    try:
+        while True:
+            now = time.monotonic()
+            if time_limit and now - t_start > time_limit:
+                break
+
+            if paused.is_set():
+                if cap is not None:
+                    cap.release()
+                    cap = None
+                    engine.reset()
+                    engine.app_pos = None  # no recentring across a pause
+                    if calib is not None:
+                        calib = None
+                        size_preview(False)
+                        print("Calibration cancelled.")
+                    print("Paused (camera off).")
+                if show:
+                    if paused_frame is None:
+                        import numpy as np
+                        paused_frame = np.zeros((view_size[1] // 2, view_size[0] // 2, 3), dtype=np.uint8)
+                        draw_preview(cv2, paused_frame, None, connections, "PAUSED", False)
+                    cv2.imshow(WINDOW, paused_frame)
+                    key = cv2.waitKey(150) & 0xFF
+                    if key in (27, ord("q")) or cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
+                        break
+                    if key == ord("p"):
+                        paused.clear()
+                else:
+                    time.sleep(0.15)
+                continue
+
+            if cap is None:
+                cap = open_camera(cv2, args.camera)
+                if cap is None:
+                    print("Could not reopen the camera; still paused.")
+                    paused.set()
+                    continue
+                print("Resumed.")
+
+            ok, frame = cap.read()
+            if not ok:
+                read_failures += 1
+                if read_failures > 60:
+                    print("The camera stopped sending images.")
+                    return 1
+                time.sleep(0.02)
+                continue
+            read_failures = 0
+
+            frame = cv2.flip(frame, 1)  # mirror, so moving right moves right
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            ts = max(int((now - t_start) * 1000), last_ts + 1)
+            last_ts = ts
+            result = landmarker.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), ts)
+
+            landmarks = result.hand_landmarks[0] if result.hand_landmarks else None
+            features = None
+            h, w = frame.shape[:2]
+            if landmarks and result.hand_world_landmarks:
+                features = extract_features(landmarks, result.hand_world_landmarks[0], w, h)
+                stats["hand"] += 1
+
+            if calib is not None:  # calibrating: take the corners, leave the mouse alone
+                step_before = calib.step
+                state = calib.update(features, w, h, now)
+                if calib.step != step_before:
+                    beep()
+                    print(f"  {calib.step}/4 {CORNER_STEPS[step_before][1].lower()}: ok")
+                if calib.done:
+                    if calib.result:
+                        engine.set_corners(calib.result)
+                        try:
+                            save_corners(calib.result, aspect=aspect)
+                            print("Calibration saved: those four corners are now the corners of your screens.")
+                        except OSError as exc:
+                            print(f"Calibration is active, but could not be saved for next time: {exc}")
+                    else:
+                        print(f"Calibration not changed: {calib.error}. Press C to try again.")
+                    calib = None
+                    engine.reset()
+                    size_preview(False)
+                    state = "IDLE"
+            elif features:
+                state = engine.update(features, now)
+            else:
+                state = engine.no_hand(now)
+            stats["frames"] += 1
+            if not announced:  # printed after start-up so it lands below the library's log lines
+                announced = True
+                print(__doc__)
+                if args.practice:
+                    print("PRACTICE MODE: gestures are shown in the preview but the mouse is not touched.\n")
+                left, top, dw, dh = engine.desktop
+                if not engine.relative:
+                    print(f"Pointer area: {'calibrated' if saved_corners else 'NOT calibrated yet (using a default)'}, "
+                          f"mapped onto all screens ({dw} x {dh} pixels). Click the preview and press C to calibrate.")
+                print("Running. Ctrl+Alt+H pauses/resumes. Close this window (or press Esc in the preview) to quit.")
+                if want_calibration:
+                    calib = start_calibration(now)
+            if args.selftest:
+                stats["brightness"] += float(frame.mean())
+
+            if show:
+                shown = None if (engine.relative or engine.scroll_only) else engine.corners
+                view = frame if (w, h) == view_size else cv2.resize(frame, view_size, interpolation=cv2.INTER_AREA)
+                cv2.imshow(WINDOW, draw_preview(cv2, view, landmarks, connections, state,
+                                                engine.scroll_only, shown, calib, engine.hold_progress))
+                key = cv2.waitKey(1) & 0xFF
+                if key in (27, ord("q")) or cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
+                    break
+                if key == ord("p"):
+                    paused.set()
+                elif key == ord("m"):
+                    engine.scroll_only = not engine.scroll_only
+                elif key == ord("c") and not engine.relative:
+                    if calib is None:
+                        calib = start_calibration(now)
+                    else:
+                        calib = None
+                        engine.reset()
+                        size_preview(False)
+                        print("Calibration cancelled.")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        engine.reset()  # lets go of the mouse button if a drag was in progress
+        if cap is not None:
+            cap.release()
+        landmarker.close()
+        if show:
+            cv2.destroyAllWindows()
+
+    if args.selftest:
+        elapsed = max(time.monotonic() - t_start, 1e-6)
+        n = max(stats["frames"], 1)
+        print(f"camera={frame_size[0]}x{frame_size[1]} frames={stats['frames']} fps={stats['frames'] / elapsed:.1f} "
+              f"hand_frames={stats['hand']} brightness={stats['brightness'] / n:.0f}/255")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

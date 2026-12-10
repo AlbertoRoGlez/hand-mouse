@@ -1,0 +1,96 @@
+# Hand Mouse
+
+Scroll and control the Windows mouse with hand gestures through a webcam.
+Built for reading long documents without reaching for the mouse, and for
+moving the pointer across several monitors.
+
+Everything runs locally. Camera frames are analysed in memory and are never
+saved or sent anywhere.
+
+## Gestures
+
+Show one hand to the camera.
+
+| Gesture | Action |
+|---|---|
+| Pinch thumb + index, hold, move the hand up / down | Scroll down / up. The further from where you pinched, the faster |
+| Quick pinch and release | Left click (two quick pinches = double click) |
+| Pinch and hold still about 0.7 s | Right click |
+| Quick pinch, then pinch again and hold, then move | Drag / select text; let go to drop |
+| Point with the index finger, other fingers curled | Pointer follows the fingertip, across all screens |
+| Open hand (all fingers stretched) | Nothing happens, and the pointer is parked where it is |
+| Hand taken away without opening it first, for 4 s | Pointer returns to the centre of the desktop |
+
+Scrolling goes to the window under the mouse pointer.
+
+## Keys
+
+- `Ctrl+Alt+H` pauses and resumes from anywhere. The camera is off while paused.
+- In the preview window (click it first):
+  - `C` calibrate the pointer area
+  - `P` pause
+  - `M` scroll-only mode on / off
+  - `Esc` or `Q` quit
+
+## Calibration
+
+Press `C` in the preview window. The app asks for four corners in turn: top
+right, top left, bottom right, bottom left. Put the tip of your index finger on
+each one and hold it still for a second until it beeps. Those four points become
+the four corners of the whole desktop (all monitors). The result is saved to
+`calibration.json` and reused on the next start.
+
+## Setup
+
+Requires Windows, Python 3.13 and a webcam.
+
+```
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+Then double-click `Hand Mouse.bat`, or run:
+
+```
+.venv\Scripts\python.exe hand_mouse.py
+```
+
+No internet connection is needed after setup.
+
+## Options
+
+| Option | Effect |
+|---|---|
+| `--practice` | Show the preview and detected gestures without touching the mouse |
+| `--scroll-only` | Only scroll; never move the pointer or click |
+| `--invert` | Hand down scrolls down (joystick style) |
+| `--calibrate` | Start with the corner calibration |
+| `--relative` | Move the pointer trackpad-style instead of mapping the corners onto the screens |
+| `--no-preview` | Do not show the camera preview window |
+| `--camera N` | Use camera number N (default 0) |
+| `--selftest` | Check camera and hand tracking for 4 seconds |
+
+## Tuning
+
+Speeds, hold times and sensitivities are constants at the top of
+`hand_mouse.py`, each with a comment. The ones most likely to need changing:
+
+- `SCROLL_GAIN`, `SCROLL_DEADZONE` for scroll speed and how far the hand must move before scrolling starts
+- `POINTER_AVERAGE_SECONDS` for pointer steadiness against lag
+- `RIGHT_CLICK_SECONDS`, `DRAG_HOLD_SECONDS` for the hold times
+- `RECENTER_SECONDS` for the return to centre (0 turns it off)
+
+## Tests
+
+The gesture logic is tested with simulated hand data; no camera is needed.
+
+```
+.venv\Scripts\python.exe tests\test_engine.py
+.venv\Scripts\python.exe tests\test_calibration_view.py
+```
+
+## Credits
+
+Hand tracking uses [MediaPipe](https://github.com/google-ai-edge/mediapipe)
+Hand Landmarker. The model file `models/hand_landmarker.task` is distributed by
+Google under the Apache License 2.0.
