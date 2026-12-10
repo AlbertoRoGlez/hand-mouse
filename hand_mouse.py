@@ -23,12 +23,15 @@ Gestures (one hand, shown to the camera):
       -> the pointer goes back to the centre of your screens (only if your
          finger was the last thing to move it, never if you used the real mouse).
 
-Keys:
-  Ctrl+Alt+H   pause / resume from anywhere (the camera is switched off while paused)
-  In the preview window (click it first):
-      C  calibrate: the app asks you to put your index finger on the top right,
-         top left, bottom right and bottom left corners (C again cancels)
-      P  pause      M  scroll-only on/off      Esc or Q  quit
+Buttons under the preview (click them with the mouse or with a pinch):
+  Pause / Resume   the camera is switched off while paused
+  Calibrate        the app asks you to put your index finger on the top right,
+                   top left, bottom right and bottom left corners
+  Scroll only      on: only scrolling works, no pointer movement or clicks
+  Quit
+
+The same things from the keyboard: Ctrl+Alt+H pauses / resumes from anywhere;
+with the preview window selected, P pause, C calibrate, M scroll only, Esc quit.
 
 Scrolling goes to whatever window is under the mouse pointer, so leave the
 pointer over the document you are reading.
@@ -98,6 +101,9 @@ LEGACY_ASPECT = 4 / 3      # calibrations saved before the wide view was used
 MODEL_PATH = Path(__file__).resolve().parent / "models" / "hand_landmarker.task"
 CALIBRATION_PATH = Path(__file__).resolve().parent / "calibration.json"
 WINDOW = "Hand Mouse"
+PREVIEW_WIDTH = 400      # width of the preview window on screen, in pixels (640 while calibrating)
+BUTTON_BAR_H = 72        # height of the button bar, on the 640-wide picture the preview is drawn at
+SLOW_CAMERA_FPS = 8      # below this many images per second gestures stop working properly
 
 
 # --------------------------------------------------------------------------
@@ -389,10 +395,18 @@ def load_corners(path: Path = CALIBRATION_PATH, aspect: float | None = None):
         saved_aspect = float(data.get("aspect", LEGACY_ASPECT))
     except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
         return None
-    if aspect and saved_aspect > 0 and abs(saved_aspect - aspect) > 0.01:
-        k = saved_aspect / aspect
-        corners = {key: (0.5 + (x - 0.5) * k, y) for key, (x, y) in corners.items()}
+    if aspect:
+        corners = convert_corners(corners, saved_aspect, aspect)
     return None if check_corners(corners) else corners
+
+
+def convert_corners(corners: dict, from_aspect: float, to_aspect: float) -> dict:
+    """Corners recorded in a camera image of one shape, expressed in another
+    (a narrower image is the centre of the wider one)."""
+    if from_aspect <= 0 or to_aspect <= 0 or abs(from_aspect - to_aspect) <= 0.01:
+        return corners
+    k = from_aspect / to_aspect
+    return {key: (0.5 + (x - 0.5) * k, y) for key, (x, y) in corners.items()}
 
 
 def save_corners(corners: dict, path: Path = CALIBRATION_PATH, aspect: float | None = None) -> None:
@@ -482,10 +496,8 @@ class GestureEngine:
         self.scroll_only = scroll_only
         self.invert = invert
         self.relative = relative   # True = trackpad style, False = calibrated corners -> all screens
-        self.frame_w, self.frame_h = max(frame_size[0], 1), max(frame_size[1], 1)
         self.desktop = mouse.virtual_screen()
-        self.px_to_screen = mouse.screen_width() / self.frame_w * CURSOR_GAIN
-        self.fs = 640.0 / self.frame_w  # smoothing is tuned for a 640-wide image
+        self.set_frame_size(frame_size)
         self.set_corners(corners or DEFAULT_CORNERS)
         self.double_click_time = mouse.double_click_time()
         self.pinch = Debounce(2)
@@ -497,6 +509,11 @@ class GestureEngine:
         self.app_pos: tuple[int, int] | None = None   # where this app last left the pointer
         self.lost_since: float | None = None          # when the hand went out of view
         self.reset()
+
+    def set_frame_size(self, frame_size: tuple[int, int]) -> None:
+        self.frame_w, self.frame_h = max(frame_size[0], 1), max(frame_size[1], 1)
+        self.px_to_screen = self.mouse.screen_width() / self.frame_w * CURSOR_GAIN
+        self.fs = 640.0 / self.frame_w  # smoothing is tuned for a 640-wide image
 
     def set_corners(self, corners: dict) -> None:
         self.corners = corners
@@ -810,6 +827,43 @@ def outlined_text(cv2, frame, text: str, org: tuple[int, int], scale: float, col
     cv2.putText(frame, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale, color, 2, cv2.LINE_AA)
 
 
+BUTTON_KEYS = ("pause", "calibrate", "scroll", "quit")
+
+
+def button_labels(paused: bool, calibrating: bool, scroll_only: bool) -> list[tuple[str, bool]]:
+    """(text, highlighted) for each button, in BUTTON_KEYS order."""
+    return [
+        ("Resume" if paused else "Pause", paused),
+        ("Cancel" if calibrating else "Calibrate", calibrating),
+        ("Scroll only", scroll_only),
+        ("Quit", False),
+    ]
+
+
+def button_at(x: int, y: int, width: int, height: int) -> str | None:
+    """Which button a click at (x, y) hits, on a preview picture of this size
+    whose bottom BUTTON_BAR_H rows are the button bar."""
+    if not (0 <= x < width and height - BUTTON_BAR_H <= y < height):
+        return None
+    return BUTTON_KEYS[min(len(BUTTON_KEYS) - 1, x * len(BUTTON_KEYS) // width)]
+
+
+def with_buttons(cv2, np, view, labels: list[tuple[str, bool]]):
+    """The preview picture with the button bar added underneath."""
+    h, w = view.shape[:2]
+    bar = np.full((BUTTON_BAR_H, w, 3), 32, dtype=np.uint8)
+    n = len(labels)
+    for i, (text, on) in enumerate(labels):
+        x0, x1 = i * w // n + 6, (i + 1) * w // n - 6
+        fill = (150, 110, 40) if on else (70, 70, 70)
+        cv2.rectangle(bar, (x0, 8), (x1, BUTTON_BAR_H - 8), fill, -1)
+        cv2.rectangle(bar, (x0, 8), (x1, BUTTON_BAR_H - 8), (200, 200, 200), 1, cv2.LINE_AA)
+        (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.72, 2)
+        cv2.putText(bar, text, ((x0 + x1 - tw) // 2, (BUTTON_BAR_H + th) // 2),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.72, (255, 255, 255), 2, cv2.LINE_AA)
+    return np.vstack((view, bar))
+
+
 def draw_preview(cv2, frame, landmarks, connections, state: str, scroll_only: bool,
                  corners: dict | None = None, calib: CornerCalibration | None = None,
                  hold_progress: float = 0.0):
@@ -881,6 +935,7 @@ def main() -> int:
 
     import cv2
     import mediapipe as mp
+    import numpy as np
     from mediapipe.tasks.python import vision
 
     if not MODEL_PATH.exists():
@@ -909,6 +964,7 @@ def main() -> int:
     aspect = frame_size[0] / frame_size[1]
     view_size = (640, round(640 / aspect))  # the preview is drawn at this size
     saved_corners = load_corners(aspect=aspect)
+    base_corners, base_aspect = saved_corners, aspect  # the calibration and the camera shape it is for
     engine = GestureEngine(mouse, frame_size, scroll_only=args.scroll_only, invert=args.invert,
                            relative=args.relative, corners=saved_corners)
     calib: CornerCalibration | None = None
@@ -925,8 +981,8 @@ def main() -> int:
 
     def size_preview(big: bool) -> None:
         if show:  # larger while calibrating, so the instructions are easy to read
-            pw = 640 if big else 320
-            ph = round(pw / aspect)
+            pw = 640 if big else PREVIEW_WIDTH
+            ph = round(pw * (view_size[1] + BUTTON_BAR_H) / view_size[0])
             cv2.resizeWindow(WINDOW, pw, ph)
             cv2.moveWindow(WINDOW, max(0, screen_w - pw - 30), max(0, screen_h - ph - 110))
 
@@ -937,19 +993,38 @@ def main() -> int:
               "  top right, top left, bottom right, bottom left.\n"
               "For each one, put the tip of your index finger there and hold it still for a second\n"
               "until you hear a beep. Go as far into the corner as your hand is still tracked\n"
-              "(the white lines on your hand stay visible). Press C again to cancel.")
+              "(the white lines on your hand stay visible). Click Cancel to stop.")
         return CornerCalibration(now)
+
+    clicks: list[tuple[int, int]] = []  # clicks on the preview window, in picture coordinates
+
+    def on_mouse(event, x, y, flags, param) -> None:
+        if event == cv2.EVENT_LBUTTONDOWN:
+            clicks.append((x, y))
+
+    def pending_actions(key: int) -> list[str]:
+        """What the user asked for since the last frame, by button or by key."""
+        actions = [{ord("p"): "pause", ord("c"): "calibrate", ord("m"): "scroll",
+                    ord("q"): "quit", 27: "quit"}.get(key)]
+        while clicks:
+            x, y = clicks.pop(0)
+            actions.append(button_at(x, y, view_size[0], view_size[1] + BUTTON_BAR_H))
+        if cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
+            actions.append("quit")
+        return [a for a in actions if a]
 
     if show:
         cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
         size_preview(False)
         cv2.setWindowProperty(WINDOW, cv2.WND_PROP_TOPMOST, 1)
+        cv2.setMouseCallback(WINDOW, on_mouse)
 
     t_start = time.monotonic()
     last_ts = -1
     read_failures = 0
     stats = {"frames": 0, "hand": 0, "brightness": 0.0}
     paused_frame = None
+    fps_t0, fps_n, slow_warned = time.monotonic(), 0, False
 
     try:
         while True:
@@ -970,15 +1045,19 @@ def main() -> int:
                     print("Paused (camera off).")
                 if show:
                     if paused_frame is None:
-                        import numpy as np
-                        paused_frame = np.zeros((view_size[1] // 2, view_size[0] // 2, 3), dtype=np.uint8)
-                        draw_preview(cv2, paused_frame, None, connections, "PAUSED", False)
+                        blank = np.zeros((view_size[1], view_size[0], 3), dtype=np.uint8)
+                        draw_preview(cv2, blank, None, connections, "PAUSED", False)
+                        paused_frame = with_buttons(cv2, np, blank, button_labels(True, False, engine.scroll_only))
                     cv2.imshow(WINDOW, paused_frame)
-                    key = cv2.waitKey(150) & 0xFF
-                    if key in (27, ord("q")) or cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
+                    actions = pending_actions(cv2.waitKey(100) & 0xFF)
+                    if "quit" in actions:
                         break
-                    if key == ord("p"):
+                    if "pause" in actions:
                         paused.clear()
+                    if "scroll" in actions:
+                        engine.scroll_only = not engine.scroll_only
+                        print(f"Scroll only: {'on' if engine.scroll_only else 'off'}")
+                        paused_frame = None
                 else:
                     time.sleep(0.15)
                 continue
@@ -990,6 +1069,7 @@ def main() -> int:
                     paused.set()
                     continue
                 print("Resumed.")
+                fps_t0, fps_n = time.monotonic(), 0
 
             ok, frame = cap.read()
             if not ok:
@@ -1010,6 +1090,26 @@ def main() -> int:
             landmarks = result.hand_landmarks[0] if result.hand_landmarks else None
             features = None
             h, w = frame.shape[:2]
+            if (w, h) != frame_size:
+                # The camera now delivers a different picture size (this happens
+                # when it is shared with another app). Adapt, and keep the
+                # calibration meaning the same hand positions.
+                frame_size, aspect = (w, h), w / h
+                view_size = (640, round(640 / aspect))
+                paused_frame = None
+                engine.set_frame_size(frame_size)
+                converted = convert_corners(base_corners, base_aspect, aspect) if base_corners else None
+                engine.set_corners(converted if converted and not check_corners(converted) else DEFAULT_CORNERS)
+                size_preview(calib is not None)
+                print(f"Camera picture is now {w} x {h}.")
+
+            fps_n += 1
+            if now - fps_t0 >= 4.0:
+                if fps_n / (now - fps_t0) < SLOW_CAMERA_FPS and not slow_warned and not args.selftest:
+                    slow_warned = True
+                    print(f"Warning: the camera is only giving {fps_n / (now - fps_t0):.0f} images per second, too few for "
+                          "gestures. This usually means another app (a call?) is using it at the same time.")
+                fps_t0, fps_n = now, 0
             if landmarks and result.hand_world_landmarks:
                 features = extract_features(landmarks, result.hand_world_landmarks[0], w, h)
                 stats["hand"] += 1
@@ -1024,12 +1124,13 @@ def main() -> int:
                     if calib.result:
                         engine.set_corners(calib.result)
                         try:
+                            base_corners, base_aspect = calib.result, aspect
                             save_corners(calib.result, aspect=aspect)
                             print("Calibration saved: those four corners are now the corners of your screens.")
                         except OSError as exc:
                             print(f"Calibration is active, but could not be saved for next time: {exc}")
                     else:
-                        print(f"Calibration not changed: {calib.error}. Press C to try again.")
+                        print(f"Calibration not changed: {calib.error}. Click Calibrate to try again.")
                     calib = None
                     engine.reset()
                     size_preview(False)
@@ -1047,8 +1148,8 @@ def main() -> int:
                 left, top, dw, dh = engine.desktop
                 if not engine.relative:
                     print(f"Pointer area: {'calibrated' if saved_corners else 'NOT calibrated yet (using a default)'}, "
-                          f"mapped onto all screens ({dw} x {dh} pixels). Click the preview and press C to calibrate.")
-                print("Running. Ctrl+Alt+H pauses/resumes. Close this window (or press Esc in the preview) to quit.")
+                          f"mapped onto all screens ({dw} x {dh} pixels). Click Calibrate under the preview to set it.")
+                print("Running. Use the buttons under the preview; closing this window also quits.")
                 if want_calibration:
                     calib = start_calibration(now)
             if args.selftest:
@@ -1057,16 +1158,18 @@ def main() -> int:
             if show:
                 shown = None if (engine.relative or engine.scroll_only) else engine.corners
                 view = frame if (w, h) == view_size else cv2.resize(frame, view_size, interpolation=cv2.INTER_AREA)
-                cv2.imshow(WINDOW, draw_preview(cv2, view, landmarks, connections, state,
-                                                engine.scroll_only, shown, calib, engine.hold_progress))
-                key = cv2.waitKey(1) & 0xFF
-                if key in (27, ord("q")) or cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
+                draw_preview(cv2, view, landmarks, connections, state,
+                             engine.scroll_only, shown, calib, engine.hold_progress)
+                cv2.imshow(WINDOW, with_buttons(cv2, np, view, button_labels(False, calib is not None, engine.scroll_only)))
+                actions = pending_actions(cv2.waitKey(1) & 0xFF)
+                if "quit" in actions:
                     break
-                if key == ord("p"):
+                if "pause" in actions:
                     paused.set()
-                elif key == ord("m"):
+                if "scroll" in actions:
                     engine.scroll_only = not engine.scroll_only
-                elif key == ord("c") and not engine.relative:
+                    print(f"Scroll only: {'on' if engine.scroll_only else 'off'}")
+                if "calibrate" in actions and not engine.relative:
                     if calib is None:
                         calib = start_calibration(now)
                     else:

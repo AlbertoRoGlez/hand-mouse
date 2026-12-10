@@ -23,18 +23,31 @@ Show one hand to the camera.
 
 Scrolling goes to the window under the mouse pointer.
 
-## Keys
+## Buttons
 
-- `Ctrl+Alt+H` pauses and resumes from anywhere. The camera is off while paused.
-- In the preview window (click it first):
-  - `C` calibrate the pointer area
-  - `P` pause
-  - `M` scroll-only mode on / off
-  - `Esc` or `Q` quit
+Under the camera preview there are four buttons. Click them with the mouse or
+with a pinch.
+
+| Button | Action |
+|---|---|
+| Pause / Resume | Stop and restart gesture control. The camera is off while paused |
+| Calibrate | Set the pointer area (see below); becomes Cancel while calibrating |
+| Scroll only | On: only scrolling works, no pointer movement or clicks |
+| Quit | Close the app |
+
+Keyboard equivalents: `Ctrl+Alt+H` pauses and resumes from anywhere. With the
+preview window selected, `P` pause, `C` calibrate, `M` scroll only, `Esc` quit.
+
+## Using it during a video call
+
+By default Windows gives the camera to one app at a time, so a call and Hand
+Mouse cannot both use it. To share it, turn on Settings > Bluetooth & devices >
+Cameras > (your camera) > Advanced camera options > "Allow multiple apps to use
+camera at the same time". Otherwise, pause Hand Mouse during calls.
 
 ## Calibration
 
-Press `C` in the preview window. The app asks for four corners in turn: top
+Click Calibrate. The app asks for four corners in turn: top
 right, top left, bottom right, bottom left. Put the tip of your index finger on
 each one and hold it still for a second until it beeps. Those four points become
 the four corners of the whole desktop (all monitors). The result is saved to
@@ -87,6 +100,7 @@ The gesture logic is tested with simulated hand data; no camera is needed.
 ```
 .venv\Scripts\python.exe tests\test_engine.py
 .venv\Scripts\python.exe tests\test_calibration_view.py
+.venv\Scripts\python.exe tests\test_buttons.py
 ```
 
 ## Credits
