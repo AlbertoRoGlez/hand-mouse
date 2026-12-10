@@ -786,7 +786,139 @@ def beep() -> None:
 # --------------------------------------------------------------------------
 # Camera + preview
 # --------------------------------------------------------------------------
-def open_camera(cv2, index: int):
+class SharedCamera:
+    """The camera opened the Windows "shared, read-only" way.
+
+    Opened like this, Hand Mouse never takes the camera for itself: a video call
+    can start or stop using it at any time and both keep getting pictures. The
+    price is that Hand Mouse cannot choose the picture size; it gets whatever
+    the app in control (or Windows) has set.
+
+    Looks enough like cv2.VideoCapture for the main loop: read(), release(),
+    isOpened(), get(width / height).
+    """
+
+    def __init__(self, index: int = 0):
+        self._index = index
+        self._lock = threading.Condition()
+        self._frame = None
+        self._seq = 0          # number of the newest frame
+        self._seen = 0         # number of the last frame handed out by read()
+        self._size = (0, 0)
+        self._ok = False
+        self.error: Exception | None = None
+        self._stop = threading.Event()
+        self._ready = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        self._ready.wait(10.0)
+
+    def isOpened(self) -> bool:
+        return self._ok
+
+    def get(self, prop: int) -> float:
+        return float(self._size[0] if prop == 3 else self._size[1] if prop == 4 else 0)  # 3/4 = cv2 width/height
+
+    def read(self, timeout: float = 1.0):
+        with self._lock:
+            if self._seq == self._seen:
+                self._lock.wait(timeout)
+            if self._seq == self._seen or self._frame is None:
+                return False, None
+            self._seen = self._seq
+            return True, self._frame
+
+    def release(self) -> None:
+        self._stop.set()
+        self._thread.join(5.0)
+        self._ok = False
+
+    def _run(self) -> None:
+        import asyncio
+        try:
+            asyncio.run(self._main())
+        except Exception as exc:  # no camera, access denied, libraries missing...
+            self.error = exc
+        finally:
+            self._ok = False
+            self._ready.set()
+
+    async def _main(self) -> None:
+        import asyncio
+
+        import numpy as np
+        from winrt.windows.graphics.imaging import BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap
+        from winrt.windows.media.capture import (MediaCapture, MediaCaptureInitializationSettings,
+                                                 MediaCaptureMemoryPreference, MediaCaptureSharingMode,
+                                                 StreamingCaptureMode)
+        from winrt.windows.media.capture.frames import (MediaFrameReaderStartStatus, MediaFrameSourceGroup,
+                                                        MediaFrameSourceKind)
+        from winrt.windows.storage.streams import Buffer
+
+        cameras = []
+        for group in await MediaFrameSourceGroup.find_all_async():
+            for info in group.source_infos:
+                if info.source_kind == MediaFrameSourceKind.COLOR:
+                    cameras.append((group, info))
+                    break
+        if self._index >= len(cameras):
+            raise RuntimeError(f"camera {self._index} not found")
+        group, info = cameras[self._index]
+
+        settings = MediaCaptureInitializationSettings()
+        settings.source_group = group
+        settings.sharing_mode = MediaCaptureSharingMode.SHARED_READ_ONLY
+        settings.streaming_capture_mode = StreamingCaptureMode.VIDEO
+        settings.memory_preference = MediaCaptureMemoryPreference.CPU
+        capture = MediaCapture()
+        await capture.initialize_async(settings)
+        reader = await capture.create_frame_reader_async(capture.frame_sources[info.id])
+        if await reader.start_async() != MediaFrameReaderStartStatus.SUCCESS:
+            capture.close()
+            raise RuntimeError("the camera would not start")
+
+        self._ok = True
+        self._ready.set()
+        last_stamp, buffer = None, None
+        try:
+            while not self._stop.is_set():
+                frame = reader.try_acquire_latest_frame()
+                if frame is not None:
+                    try:
+                        video = frame.video_media_frame
+                        bitmap = video.software_bitmap if video is not None else None
+                        stamp = frame.system_relative_time
+                        if bitmap is not None and (stamp is None or stamp != last_stamp):
+                            last_stamp = stamp
+                            bgra = SoftwareBitmap.convert(bitmap, BitmapPixelFormat.BGRA8, BitmapAlphaMode.IGNORE)
+                            w, h = bgra.pixel_width, bgra.pixel_height
+                            if buffer is None or buffer.capacity < w * h * 4:
+                                buffer = Buffer(w * h * 4)
+                            bgra.copy_to_buffer(buffer)
+                            pixels = np.frombuffer(memoryview(buffer), dtype=np.uint8, count=w * h * 4)
+                            image = np.ascontiguousarray(pixels.reshape(h, w, 4)[:, :, :3])  # BGR, own copy
+                            with self._lock:
+                                self._frame, self._size = image, (w, h)
+                                self._seq += 1
+                                self._lock.notify_all()
+                    finally:
+                        frame.close()
+                await asyncio.sleep(0.004)
+        finally:
+            try:
+                await reader.stop_async()
+            finally:
+                capture.close()
+
+
+def open_camera(cv2, index: int, shared: bool = True):
+    """Opens the camera. Shared mode first (works alongside a video call); if
+    that is not possible, the ordinary way, which takes the camera for itself."""
+    if shared:
+        cam = SharedCamera(index)
+        if cam.isOpened() and cam.read(timeout=4.0)[0]:
+            return cam
+        cam.release()
     for backend in (cv2.CAP_DSHOW, cv2.CAP_ANY):
         cap = cv2.VideoCapture(index, backend)
         if cap.isOpened():
@@ -922,6 +1054,8 @@ def main() -> int:
     parser.add_argument("--relative", action="store_true", help="move the pointer trackpad-style instead of mapping the corners onto the screens")
     parser.add_argument("--no-preview", action="store_true", help="do not show the small camera window")
     parser.add_argument("--camera", type=int, default=0, help="camera number (default 0)")
+    parser.add_argument("--exclusive-camera", action="store_true",
+                        help="take the camera for Hand Mouse alone (the old way); video calls cannot use it at the same time")
     parser.add_argument("--practice", action="store_true", help="show the preview and the detected gestures, but do not touch the mouse")
     parser.add_argument("--selftest", action="store_true", help="check camera + hand tracking for a few seconds, without touching the mouse")
     parser.add_argument("--seconds", type=float, default=0.0, help=argparse.SUPPRESS)  # auto-quit, for testing
@@ -954,11 +1088,12 @@ def main() -> int:
     )
     connections = vision.HandLandmarksConnections.HAND_CONNECTIONS
 
-    cap = open_camera(cv2, args.camera)
+    cap = open_camera(cv2, args.camera, shared=not args.exclusive_camera)
     if cap is None:
         print("Could not open the camera. Is another app (Teams, Zoom, Camera...) using it?")
         return 1
     frame_size = (int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 640, int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 480)
+    shared_mode = isinstance(cap, SharedCamera)
 
     mouse = NullMouse() if args.selftest else PracticeMouse() if args.practice else WinMouse()
     aspect = frame_size[0] / frame_size[1]
@@ -1063,7 +1198,7 @@ def main() -> int:
                 continue
 
             if cap is None:
-                cap = open_camera(cv2, args.camera)
+                cap = open_camera(cv2, args.camera, shared=not args.exclusive_camera)
                 if cap is None:
                     print("Could not reopen the camera; still paused.")
                     paused.set()
@@ -1149,6 +1284,10 @@ def main() -> int:
                 if not engine.relative:
                     print(f"Pointer area: {'calibrated' if saved_corners else 'NOT calibrated yet (using a default)'}, "
                           f"mapped onto all screens ({dw} x {dh} pixels). Click Calibrate under the preview to set it.")
+                if isinstance(cap, SharedCamera):
+                    print("Camera: shared mode. A video call can use the camera at the same time.")
+                else:
+                    print("Camera: exclusive mode. Other apps cannot use the camera while Hand Mouse runs.")
                 print("Running. Use the buttons under the preview; closing this window also quits.")
                 if want_calibration:
                     calib = start_calibration(now)
@@ -1190,7 +1329,8 @@ def main() -> int:
     if args.selftest:
         elapsed = max(time.monotonic() - t_start, 1e-6)
         n = max(stats["frames"], 1)
-        print(f"camera={frame_size[0]}x{frame_size[1]} frames={stats['frames']} fps={stats['frames'] / elapsed:.1f} "
+        print(f"camera={frame_size[0]}x{frame_size[1]} mode={'shared' if shared_mode else 'exclusive'} "
+              f"frames={stats['frames']} fps={stats['frames'] / elapsed:.1f} "
               f"hand_frames={stats['hand']} brightness={stats['brightness'] / n:.0f}/255")
     return 0
 

@@ -40,10 +40,19 @@ preview window selected, `P` pause, `C` calibrate, `M` scroll only, `Esc` quit.
 
 ## Using it during a video call
 
-By default Windows gives the camera to one app at a time, so a call and Hand
-Mouse cannot both use it. To share it, turn on Settings > Bluetooth & devices >
-Cameras > (your camera) > Advanced camera options > "Allow multiple apps to use
-camera at the same time". Otherwise, pause Hand Mouse during calls.
+Hand Mouse opens the camera in Windows' shared, read-only mode, so a video call
+can use the camera at the same time, whichever of the two starts first. In
+shared mode Hand Mouse cannot choose the picture size; it adapts to whatever the
+call sets and keeps the calibration.
+
+It also helps to turn on Settings > Bluetooth & devices > Cameras > (your
+camera) > Advanced camera options > "Allow multiple apps to use camera at the
+same time".
+
+Hand Mouse keeps reading your hands during a call, so gestures you make while
+talking can click or scroll. Use Scroll only or Pause if that gets in the way.
+
+`--exclusive-camera` goes back to taking the camera for Hand Mouse alone.
 
 ## Calibration
 
@@ -81,6 +90,7 @@ No internet connection is needed after setup.
 | `--relative` | Move the pointer trackpad-style instead of mapping the corners onto the screens |
 | `--no-preview` | Do not show the camera preview window |
 | `--camera N` | Use camera number N (default 0) |
+| `--exclusive-camera` | Take the camera for Hand Mouse alone; calls cannot use it at the same time |
 | `--selftest` | Check camera and hand tracking for 4 seconds |
 
 ## Tuning
